@@ -618,11 +618,6 @@ class _NewThreadDialogState extends State<_NewThreadDialog> {
               name: _project.title,
               path: _project.workspaceRoot,
             ),
-          TextField(
-            autofocus: true,
-            decoration: const InputDecoration(labelText: 'Title'),
-            onChanged: (title) => setState(() => _title = title.trim()),
-          ),
           ModelSettingsButton(
             agentLabel: 'Agent · $agentName',
             label: 'Model · ${model?.name ?? selection.model}',
@@ -630,6 +625,10 @@ class _NewThreadDialogState extends State<_NewThreadDialog> {
           ),
           if (model == null)
             const Text('Selection unavailable. Choose an agent and model.'),
+          TextField(
+            decoration: const InputDecoration(labelText: 'Title'),
+            onChanged: (title) => setState(() => _title = title.trim()),
+          ),
         ],
       ),
       submitLabel: 'Create',

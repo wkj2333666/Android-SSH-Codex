@@ -534,6 +534,9 @@ void main() {
     expect(find.byType(NewSessionDialog), findsOneWidget);
     expect(find.text('Agent · Codex'), findsOneWidget);
     expect(find.text('Model · gpt-6.2-sol'), findsOneWidget);
+    expect(tester.testTextInput.isVisible, isFalse);
+    expect(tester.getCenter(find.text('Agent · Codex')).dy,
+        lessThan(tester.getCenter(_field('Title')).dy));
     await tester.enterText(_field('Title'), 'Build a widget');
     await _tap(tester, 'Model · gpt-6.2-sol');
     expect(find.byType(T3ModelPickerSheet), findsOneWidget);
