@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:android_ssh_codex/src/diagnostics.dart';
 import 'package:android_ssh_codex/src/t3/rpc/t3_effect_rpc_client.dart';
 import 'package:android_ssh_codex/src/t3/rpc/t3_rpc_errors.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -114,16 +115,25 @@ void main() {
       expect(client.isClosed, isFalse);
     });
 
-    for (final cause in [
-      {'_tag': 'Die', 'defect': 'unexpected exception'},
-      {'_tag': 'Interrupt', 'fiberId': 123},
+    for (final (name, cause) in [
+      ('Die', {'_tag': 'Die', 'defect': 'unexpected exception'}),
+      (
+        'Interrupt with a numeric fiberId',
+        {'_tag': 'Interrupt', 'fiberId': 123},
+      ),
+      ('Interrupt with a null fiberId', {'_tag': 'Interrupt', 'fiberId': null}),
+      ('Interrupt without a fiberId', {'_tag': 'Interrupt'}),
     ]) {
-      test('fails the request on an Exit with a ${cause['_tag']} cause',
-          () async {
+      test('fails the request on an Exit with $name', () async {
         final failure = expectLater(
           client.request('server.probe', {}),
-          throwsA(isA<T3RpcException>()
-              .having((error) => error.errorTag, 'errorTag', cause['_tag'])),
+          throwsA(
+            isA<T3RpcException>().having(
+              (error) => error.errorTag,
+              'errorTag',
+              cause['_tag'],
+            ),
+          ),
         );
         channel.receive(_failure('1', [cause]));
         await failure;
@@ -154,22 +164,39 @@ void main() {
       ]);
     });
 
-    test('acks a paused subscription and interrupts it on cancellation',
-        () async {
-      final values = <Object?>[];
-      final subscription = client.subscribe('orchestration.subscribeThread',
-          {'threadId': 'one'}).listen(values.add)
-        ..pause();
-      channel.receive(_chunk('1', [1, 2]));
-      expect(values, isEmpty);
-      expect(channel.sent.last, {'_tag': 'Ack', 'requestId': '1'});
-      await subscription.cancel();
-      expect(channel.sent.last, {'_tag': 'Interrupt', 'requestId': '1'});
-      channel.receive(_chunk('1', [3]));
-      expect(channel.sent.last, {'_tag': 'Ack', 'requestId': '1'});
-      channel.receive(_success('1', null));
+    test('completes a stream on Exit.Success without a value', () async {
+      final values = client.subscribe('orchestration.subscribeShell', {});
+      final completed = expectLater(values, emitsInOrder([1, emitsDone]));
+      channel.receive(_chunk('1', [1]));
+      channel.receiveText(
+        '{"_tag":"Exit","requestId":"1",'
+        '"exit":{"_tag":"Success"}}',
+      );
+      await completed;
       expect(client.isClosed, isFalse);
     });
+
+    test(
+      'acks paused subscriptions and ignores chunks after cancellation',
+      () async {
+        final values = <Object?>[];
+        final subscription = client.subscribe('orchestration.subscribeThread',
+            {'threadId': 'one'}).listen(values.add)
+          ..pause();
+        channel.receive(_chunk('1', [1, 2]));
+        expect(values, isEmpty);
+        expect(channel.sent.last, {'_tag': 'Ack', 'requestId': '1'});
+        await subscription.cancel();
+        expect(channel.sent.last, {'_tag': 'Interrupt', 'requestId': '1'});
+        channel.receive(_chunk('1', [3]));
+        expect(channel.sent.skip(1), [
+          {'_tag': 'Ack', 'requestId': '1'},
+          {'_tag': 'Interrupt', 'requestId': '1'},
+        ]);
+        channel.receive(_success('1', null));
+        expect(client.isClosed, isFalse);
+      },
+    );
 
     test('manual close fails pending calls and allows safe cancellation',
         () async {
@@ -209,16 +236,25 @@ void main() {
       ('legacy Chunk field', '{"_tag":"Chunk","requestId":"2","chunk":[1]}'),
       (
         'legacy Exit id',
-        '{"_tag":"Exit","id":"1","exit":{"_tag":"Success","value":null}}'
+        '{"_tag":"Exit","id":"1","exit":{"_tag":"Success","value":null}}',
       ),
       (
-        'Exit without a value',
-        '{"_tag":"Exit","requestId":"1","exit":{"_tag":"Success"}}'
+        'non-null stream Exit.Success value',
+        jsonEncode(_success('2', 'unexpected value')),
       ),
       (
         'invalid Exit cause',
-        '{"_tag":"Exit","requestId":"1","exit":{"_tag":"Failure","cause":[{"_tag":"Fail"}]}}'
+        '{"_tag":"Exit","requestId":"1","exit":{"_tag":"Failure","cause":[{"_tag":"Fail"}]}}',
       ),
+      for (final fiberId in ['oops', true])
+        (
+          'invalid Interrupt fiberId ($fiberId)',
+          jsonEncode(
+            _failure('1', [
+              {'_tag': 'Interrupt', 'fiberId': fiberId},
+            ]),
+          ),
+        ),
     ]) {
       test('$name fails pending requests and streams', () async {
         final expected =
@@ -261,6 +297,60 @@ void main() {
         expect(channel.closeCalls, 1);
       });
     }
+  });
+
+  test('peer disconnect completes done even if closing the sink fails',
+      () async {
+    final error = StateError('Sink close failed');
+    final diagnostics = <(String, Object?)>[];
+    await Diagnostics.relayWhile(
+      (event, fields) => diagnostics.add((event, fields['error'])),
+      () async {
+        final channel = FakeRpcChannel(closeError: error);
+        final client = T3EffectRpcClient(channel);
+        await channel.ready;
+        await channel.disconnect();
+        // Give the test zone a turn to catch any error from an unobserved done.
+        await Future<void>.delayed(Duration.zero);
+        await client.done;
+        expect(client.isClosed, isTrue);
+        expect(channel.closeCalls, 1);
+      },
+    );
+    expect(diagnostics, [
+      ('t3.rpc.closeError', error.toString()),
+    ]);
+  });
+
+  test('close waits for and logs both cleanup failures', () async {
+    final closeError = StateError('Sink close failed');
+    final cancelError = StateError('Incoming cancellation failed');
+    final cancellation = Completer<void>();
+    final diagnostics = <(String, Object?)>[];
+    await Diagnostics.relayWhile(
+      (event, fields) => diagnostics.add((event, fields['error'])),
+      () async {
+        final channel = FakeRpcChannel(
+          closeError: closeError,
+          onCancel: () => cancellation.future,
+        );
+        final client = T3EffectRpcClient(channel);
+        var closed = false;
+        final closing = client.close().then((_) => closed = true);
+        await Future<void>.delayed(Duration.zero);
+        expect(channel.closeCalls, 1);
+        expect(closed, isFalse);
+
+        cancellation.completeError(cancelError);
+        await closing;
+      },
+    );
+    expect(
+        diagnostics,
+        unorderedEquals([
+          ('t3.rpc.closeError', closeError.toString()),
+          ('t3.rpc.closeError', cancelError.toString()),
+        ]));
   });
 
   test('waits for the handshake and drops a subscription cancelled before it',
@@ -376,14 +466,20 @@ Matcher transportError(T3RpcTransportFailureReason reason) =>
         .having((error) => error.reason, 'reason', reason);
 
 final class FakeRpcChannel extends Fake implements WebSocketChannel {
-  FakeRpcChannel({Future<void>? ready}) : ready = ready ?? Future<void>.value();
+  FakeRpcChannel({
+    Future<void>? ready,
+    Object? closeError,
+    Future<void> Function()? onCancel,
+  })  : ready = ready ?? Future<void>.value(),
+        _incoming = StreamController<Object?>(
+          sync: true,
+          // Keep cancellation completion in the test's clock zone.
+          onCancel: onCancel ?? (() => Future<void>.value()),
+        ),
+        _sink = _RecordingSink(closeError);
 
-  final _incoming = StreamController<Object?>(
-    sync: true,
-    // Keep cancellation completion in the test's clock zone.
-    onCancel: () => Future<void>.value(),
-  );
-  final _sink = _RecordingSink();
+  final StreamController<Object?> _incoming;
+  final _RecordingSink _sink;
 
   @override
   final Future<void> ready;
@@ -403,6 +499,9 @@ final class FakeRpcChannel extends Fake implements WebSocketChannel {
 }
 
 final class _RecordingSink extends Fake implements WebSocketSink {
+  _RecordingSink(this._closeError);
+
+  final Object? _closeError;
   final sent = <Map<String, Object?>>[];
   int closeCalls = 0;
 
@@ -415,5 +514,6 @@ final class _RecordingSink extends Fake implements WebSocketSink {
   @override
   Future<void> close([int? closeCode, String? closeReason]) async {
     closeCalls++;
+    if (_closeError case final error?) throw error;
   }
 }

@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+import '../../diagnostics.dart';
 import 't3_rpc_errors.dart';
 import 't3_socket_frame_joiner.dart';
 
@@ -192,8 +193,8 @@ final class T3EffectRpcClient {
           final emit = call.onChunk;
           if (emit == null) _malformed('Chunk for unary RPC ${call.method}');
           values.forEach(emit);
+          _send(jsonEncode({'_tag': 'Ack', 'requestId': id}));
         }
-        _send(jsonEncode({'_tag': 'Ack', 'requestId': id}));
       case {'_tag': 'Exit', 'requestId': final String id, 'exit': final exit}
           when id.isNotEmpty:
         _handleExit(id, exit);
@@ -216,7 +217,8 @@ final class T3EffectRpcClient {
   void _handleExit(String id, Object? exit) {
     final call = _pending[id];
     switch (exit) {
-      case {'_tag': 'Success', 'value': final value}:
+      case final Map<String, Object?> success when success['_tag'] == 'Success':
+        final value = success['value'];
         if (call?.onChunk != null && value != null) {
           _malformed('Stream Exit.Success must have a null value');
         }
@@ -242,14 +244,9 @@ final class T3EffectRpcClient {
             message: 'RPC handler defect: $defect',
             rawError: defect,
           ),
-        {'_tag': 'Interrupt', 'fiberId': final num? fiberId} => T3RpcException(
-            method: method,
-            errorTag: 'Interrupt',
-            message: fiberId == null
-                ? 'RPC handler interrupted'
-                : 'RPC handler interrupted by fiber $fiberId',
-            rawError: reason,
-          ),
+        final Map<String, Object?> interrupt
+            when interrupt['_tag'] == 'Interrupt' =>
+          _decodeInterrupt(method, interrupt),
         _ => _malformed('Invalid Exit.Failure cause for $method'),
       };
       if (failure == null || error is T3RpcAuthorizationException) {
@@ -263,6 +260,21 @@ final class T3EffectRpcClient {
           message: 'RPC failed with an empty cause',
           rawError: cause,
         );
+  }
+
+  T3RpcException _decodeInterrupt(String method, Map<String, Object?> reason) {
+    final fiberId = reason['fiberId'];
+    if (fiberId != null && fiberId is! num) {
+      _malformed('Invalid Exit.Failure cause for $method');
+    }
+    return T3RpcException(
+      method: method,
+      errorTag: 'Interrupt',
+      message: fiberId == null
+          ? 'RPC handler interrupted'
+          : 'RPC handler interrupted by fiber $fiberId',
+      rawError: reason,
+    );
   }
 
   T3RpcException _decodeFail(String method, Object? error) {
@@ -325,19 +337,18 @@ final class T3EffectRpcClient {
     _done.complete(_closeChannel());
   }
 
-  Future<void> _closeChannel() async {
-    try {
-      await Future.wait<void>([
-        Future<void>.sync(() async {
+  Future<void> _closeChannel() => Future.wait<void>([
+        _cleanup(() async {
           await _channel.sink.close();
         }),
-        Future<void>.sync(_incoming.cancel),
+        _cleanup(_incoming.cancel),
       ]);
+
+  Future<void> _cleanup(Future<void> Function() action) async {
+    try {
+      await action();
     } catch (error) {
-      throw T3RpcTransportException(
-        reason: T3RpcTransportFailureReason.closed,
-        message: 'WebSocket cleanup failed: $error',
-      );
+      Diagnostics.record('t3.rpc.closeError', {'error': error.toString()});
     }
   }
 }
