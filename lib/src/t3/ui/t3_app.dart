@@ -3,9 +3,11 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../diagnostics.dart';
 import '../../ports/port_forward.dart';
+import '../../ui/app_theme.dart';
 import '../../ui/preview_browser.dart';
 import '../../ui/widgets/remote_file_actions.dart';
 import '../../ui/widgets/remote_port_link_scope.dart';
+import '../../ui/widgets/workspace_navigation.dart';
 import '../controller/t3_app_controller.dart';
 import 't3_hosts_view.dart';
 import 't3_thread_view.dart';
@@ -203,15 +205,15 @@ class _T3AppState extends State<T3App> {
         title: 'Android SSH T3',
         debugShowCheckedModeBanner: false,
         scaffoldMessengerKey: _messenger,
-        theme: _theme(Brightness.light),
-        darkTheme: _theme(Brightness.dark),
+        theme: buildAppTheme(Brightness.light),
+        darkTheme: buildAppTheme(Brightness.dark),
         themeMode: ThemeMode.system,
         home: ListenableBuilder(listenable: _controller, builder: _buildShell),
       );
 
   Widget _buildShell(BuildContext context, Widget? child) {
     final controller = _controller;
-    final wide = MediaQuery.sizeOf(context).width >= 800;
+    final wide = isWideWorkspace(context);
     final projects = controller.projects;
     final project = projects.where((p) => p.id == _projectId).firstOrNull ??
         projects.firstOrNull;
@@ -220,6 +222,14 @@ class _T3AppState extends State<T3App> {
     final activeProject =
         thread == null ? project : controller.projectById(thread.projectId);
     final actions = _actions(context, controller);
+    WorkspaceNavigation navigation({List<Widget>? desktopActions}) =>
+        WorkspaceNavigation(
+          appLabel: 'Remote T3',
+          conversationsLabel: 'Threads',
+          selectedIndex: _section.index,
+          onSelected: (index) => _selectSection(_T3Section.values[index]),
+          desktopActions: desktopActions,
+        );
     final section = switch (_section) {
       _T3Section.hosts => T3HostsView(
           key: ObjectKey(controller),
@@ -251,7 +261,7 @@ class _T3AppState extends State<T3App> {
           body: Row(
             children: [
               if (wide) ...[
-                _desktopNavigation(actions),
+                navigation(desktopActions: actions),
                 const VerticalDivider(width: 1),
               ],
               Expanded(key: ValueKey(_section), child: section),
@@ -261,66 +271,11 @@ class _T3AppState extends State<T3App> {
                   (_section == _T3Section.threads &&
                       controller.activeThreadId != null)
               ? null
-              : NavigationBar(
-                  height: 56,
-                  selectedIndex: _section.index,
-                  onDestinationSelected: (index) =>
-                      _selectSection(_T3Section.values[index]),
-                  destinations: const [
-                    NavigationDestination(
-                      icon: Icon(Icons.dns_outlined),
-                      selectedIcon: Icon(Icons.dns),
-                      label: 'Hosts',
-                    ),
-                    NavigationDestination(
-                      icon: Icon(Icons.forum_outlined),
-                      selectedIcon: Icon(Icons.forum),
-                      label: 'Threads',
-                    ),
-                  ],
-                ),
+              : navigation(),
         ),
       ),
     );
   }
-
-  Widget _desktopNavigation(List<Widget> actions) => SizedBox(
-        key: const Key('compact-navigation'),
-        width: 72,
-        child: SafeArea(
-          child: SingleChildScrollView(
-            child: Column(
-              children: [
-                const SizedBox(height: 12),
-                const Tooltip(
-                  message: 'Remote T3',
-                  child: Padding(
-                    padding: EdgeInsets.all(12),
-                    child: Icon(Icons.terminal, size: 22),
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Hosts',
-                  icon: const Icon(Icons.dns_outlined),
-                  selectedIcon: const Icon(Icons.dns),
-                  isSelected: _section == _T3Section.hosts,
-                  onPressed: () => _selectSection(_T3Section.hosts),
-                ),
-                IconButton(
-                  tooltip: 'Threads',
-                  icon: const Icon(Icons.forum_outlined),
-                  selectedIcon: const Icon(Icons.forum),
-                  isSelected: _section == _T3Section.threads,
-                  onPressed: () => _selectSection(_T3Section.threads),
-                ),
-                const Divider(indent: 12, endIndent: 12),
-                ...actions,
-                const SizedBox(height: 12),
-              ],
-            ),
-          ),
-        ),
-      );
 
   List<Widget> _actions(BuildContext context, T3AppController controller) {
     final host = controller.selectedHost;
@@ -413,33 +368,4 @@ class _T3AppState extends State<T3App> {
       ),
     ];
   }
-}
-
-ThemeData _theme(Brightness brightness) {
-  final dark = brightness == Brightness.dark;
-  final scheme = ColorScheme.fromSeed(
-    seedColor: const Color(0xFF3759AA),
-    brightness: brightness,
-    primary: dark ? const Color(0xFFB5C5FF) : const Color(0xFF3759AA),
-    secondary: dark ? const Color(0xFF66D4C9) : const Color(0xFF096B64),
-    surface: dark ? const Color(0xFF171A1C) : const Color(0xFFF8FAF9),
-  );
-  return ThemeData(
-    useMaterial3: true,
-    colorScheme: scheme,
-    scaffoldBackgroundColor: scheme.surface,
-    dividerColor: scheme.outlineVariant.withValues(alpha: 0.7),
-    cardTheme: CardThemeData(
-      elevation: 0,
-      margin: EdgeInsets.zero,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(8),
-        side: BorderSide(color: scheme.outlineVariant),
-      ),
-    ),
-    inputDecorationTheme: const InputDecorationTheme(
-      border: OutlineInputBorder(),
-      isDense: true,
-    ),
-  );
 }

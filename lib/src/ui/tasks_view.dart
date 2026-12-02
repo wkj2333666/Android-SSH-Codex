@@ -7,6 +7,9 @@ import 'task_view.dart';
 import 'task_manager.dart';
 import 'turn_settings_picker.dart';
 import 'widgets/connection_badge.dart';
+import 'widgets/new_session_dialog.dart';
+import 'widgets/workspace_navigation.dart';
+import 'widgets/workspace_pane.dart';
 import 'permission_picker.dart';
 import '../tasks/permission_mode.dart';
 
@@ -25,7 +28,7 @@ class _TasksWorkspaceState extends State<TasksWorkspace> {
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
-    final wide = MediaQuery.sizeOf(context).width >= 800;
+    final wide = isWideWorkspace(context);
     final selected = controller.selectedTask;
     if (!wide && selected != null) {
       return SafeArea(
@@ -49,7 +52,7 @@ class _TasksWorkspaceState extends State<TasksWorkspace> {
           const VerticalDivider(width: 1),
           Expanded(
             child: selected == null
-                ? const _NoTaskSelected()
+                ? const WorkspaceNoConversationSelected(label: 'Select a task')
                 : TaskView(
                     key: ValueKey(selected.id),
                     controller: controller,
@@ -123,87 +126,73 @@ class _TaskList extends StatelessWidget {
         resolveTurnSettings(controller.models, const TurnSettings());
     final accepted = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('New task'),
-        content: SizedBox(
-          width: 480,
-          child: Form(
-              key: form,
-              child: SingleChildScrollView(
-                  child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (project == null)
-                    TextFormField(
-                      initialValue: cwd,
-                      onChanged: (value) => cwd = value,
-                      key: const Key('new-task-cwd'),
-                      decoration: const InputDecoration(
-                        labelText: 'Remote working directory (optional)',
-                        helperText:
-                            'Leave blank for a private session directory on the SSH host.',
-                        helperMaxLines: 2,
-                        prefixIcon: Icon(Icons.folder_outlined),
-                      ),
-                    )
-                  else
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(Icons.folder_outlined),
-                      title: Text(project.name),
-                      subtitle: Text(project.cwd),
-                    ),
-                  const SizedBox(height: 12),
-                  TextFormField(
-                    initialValue: prompt,
-                    onChanged: (value) => prompt = value,
-                    key: const Key('new-task-prompt'),
-                    validator: (value) => value == null || value.trim().isEmpty
-                        ? 'Enter a task message.'
-                        : null,
-                    minLines: 3,
-                    maxLines: 6,
-                    autofocus: true,
-                    decoration: const InputDecoration(
-                      labelText: 'Task',
-                      alignLabelWithHint: true,
-                    ),
+      builder: (context) => NewSessionDialog(
+        title: 'New task',
+        content: Form(
+          key: form,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            spacing: 12,
+            children: [
+              if (project == null)
+                TextFormField(
+                  initialValue: cwd,
+                  onChanged: (value) => cwd = value,
+                  key: const Key('new-task-cwd'),
+                  decoration: const InputDecoration(
+                    labelText: 'Remote working directory (optional)',
+                    helperText:
+                        'Leave blank for a private session directory on the SSH host.',
+                    helperMaxLines: 2,
+                    prefixIcon: Icon(Icons.folder_outlined),
                   ),
-                  const SizedBox(height: 12),
-                  StatefulBuilder(
-                    builder: (context, setDialogState) =>
-                        Column(mainAxisSize: MainAxisSize.min, children: [
-                      TurnSettingsPicker(
-                        accountUsage: controller.accountUsage,
-                        models: controller.models,
-                        value: turnSettings,
-                        onChanged: (value) =>
-                            setDialogState(() => turnSettings = value),
-                      ),
-                      PermissionPicker(
-                          value: permissionMode,
-                          onChanged: (value) =>
-                              setDialogState(() => permissionMode = value))
-                    ]),
-                  ),
-                ],
-              ))),
+                )
+              else
+                SessionProjectSummary(name: project.name, path: project.cwd),
+              TextFormField(
+                initialValue: prompt,
+                onChanged: (value) => prompt = value,
+                key: const Key('new-task-prompt'),
+                validator: (value) => value == null || value.trim().isEmpty
+                    ? 'Enter a task message.'
+                    : null,
+                minLines: 3,
+                maxLines: 6,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  labelText: 'Task',
+                  alignLabelWithHint: true,
+                ),
+              ),
+              StatefulBuilder(
+                builder: (context, setDialogState) => Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TurnSettingsPicker(
+                      accountUsage: controller.accountUsage,
+                      models: controller.models,
+                      value: turnSettings,
+                      onChanged: (value) =>
+                          setDialogState(() => turnSettings = value),
+                    ),
+                    PermissionPicker(
+                      value: permissionMode,
+                      onChanged: (value) =>
+                          setDialogState(() => permissionMode = value),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton.icon(
-            onPressed: () {
-              if (form.currentState?.validate() == true) {
-                Navigator.pop(context, true);
-              }
-            },
-            icon: const Icon(Icons.arrow_forward),
-            label: const Text('Start'),
-          ),
-        ],
+        submitLabel: 'Start',
+        onCancel: () => Navigator.pop(context, false),
+        onSubmit: () {
+          if (form.currentState?.validate() == true) {
+            Navigator.pop(context, true);
+          }
+        },
       ),
     );
     if (accepted == true && prompt.trim().isNotEmpty) {
@@ -447,249 +436,173 @@ class _TaskListPaneState extends State<TaskListPane> {
         model.projectTasks.isNotEmpty ||
         model.recentTasks.isNotEmpty ||
         model.unassignedTasks.isNotEmpty;
-    return Column(
+    final refresh = widget.onRefresh;
+    final list = ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 14, 8, 10),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Workspace',
-                      style: Theme.of(context).textTheme.titleLarge,
-                    ),
-                    const SizedBox(height: 3),
-                    ConnectionBadge(phase: model.connectionPhase),
-                  ],
+        if (_mode == TaskListMode.tasks) ...[
+          const WorkspaceSectionHeader(
+            title: 'Recent tasks',
+            subtitle: 'Newest activity first',
+          ),
+          if (recentTasks.isEmpty)
+            const WorkspaceEmptySection(message: 'No recent tasks')
+          else
+            for (final task in recentTasks)
+              _TaskRow(
+                task: task,
+                selected: model.selectedTaskId == task.id,
+                onTap: () => widget.onTaskSelected?.call(task.id),
+              ),
+          if (model.hasMoreRecentTasks || model.loadingRecentTasks)
+            _LoadMoreButton(
+              key: const Key('load-more-recent'),
+              loading: model.loadingRecentTasks,
+              onPressed: model.connected ? widget.onLoadMoreRecentTasks : null,
+            ),
+        ] else ...[
+          if (project == null)
+            const _NoProjectSelected()
+          else ...[
+            WorkspaceSectionHeader(
+              title: project.name,
+              subtitle: project.cwd,
+            ),
+            if (projectTasks.isEmpty && model.loadingProjectPage)
+              const Padding(
+                padding: EdgeInsets.all(24),
+                child: Center(
+                  child: CircularProgressIndicator(
+                    key: Key('project-head-progress'),
+                  ),
                 ),
+              )
+            else if (projectTasks.isEmpty)
+              const WorkspaceEmptySection(
+                message: 'No tasks in this project',
+              )
+            else
+              for (final task in projectTasks)
+                _TaskRow(
+                  task: task,
+                  selected: model.selectedTaskId == task.id,
+                  onTap: () => widget.onTaskSelected?.call(task.id),
+                ),
+            if (projectTasks.isNotEmpty &&
+                (model.hasMoreProjectTasks || model.loadingProjectPage))
+              _LoadMoreButton(
+                key: const Key('load-more-project'),
+                loading: model.loadingProjectPage,
+                onPressed:
+                    model.connected ? widget.onLoadMoreProjectTasks : null,
               ),
-              IconButton(
-                tooltip: 'Refresh tasks',
-                onPressed: model.connected ? widget.onRefresh : null,
-                icon: const Icon(Icons.refresh),
-              ),
-              if (widget.onManageTasks != null)
-                IconButton(
-                    tooltip: 'Manage tasks',
-                    onPressed: model.connected ? widget.onManageTasks : null,
-                    icon: const Icon(Icons.manage_search)),
-              IconButton(
-                tooltip: 'Add project',
-                onPressed: model.connected && _mode == TaskListMode.projects
-                    ? widget.onAddProject
-                    : null,
-                icon: const Icon(Icons.create_new_folder_outlined),
-              ),
-              IconButton.filled(
-                tooltip: 'New task',
-                onPressed: model.connected
-                    ? () => widget.onNewTask?.call(_mode)
-                    : null,
-                icon: const Icon(Icons.add),
-              ),
+          ],
+          const Divider(height: 1),
+          ExpansionTile(
+            key: ValueKey(model.unassignedExpanded),
+            initiallyExpanded: model.unassignedExpanded,
+            leading: const Icon(Icons.inbox_outlined),
+            title: const Text('Unassigned'),
+            subtitle: Text(
+              '${model.unassignedTasks.length} recent tasks',
+            ),
+            onExpansionChanged: (_) => widget.onToggleUnassigned?.call(),
+            children: [
+              if (unassignedTasks.isEmpty)
+                const WorkspaceEmptySection(
+                  message: 'No unassigned tasks in recent history',
+                )
+              else
+                for (final task in unassignedTasks)
+                  _TaskRow(
+                    task: task,
+                    selected: model.selectedTaskId == task.id,
+                    onTap: () => widget.onTaskSelected?.call(task.id),
+                  ),
+              if (model.hasMoreUnassignedTasks || model.loadingUnassignedPage)
+                _LoadMoreButton(
+                  key: const Key('load-more-unassigned'),
+                  loading: model.loadingUnassignedPage,
+                  onPressed:
+                      model.connected ? widget.onLoadMoreUnassignedTasks : null,
+                ),
             ],
           ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-          child: SizedBox(
-            width: double.infinity,
-            child: SegmentedButton<TaskListMode>(
-              key: const Key('task-list-mode'),
-              segments: const [
-                ButtonSegment(
-                  value: TaskListMode.projects,
-                  icon: Icon(Icons.folder_outlined),
-                  label: Text('Projects'),
-                ),
-                ButtonSegment(
-                  value: TaskListMode.tasks,
-                  icon: Icon(Icons.history),
-                  label: Text('Tasks'),
-                ),
-              ],
-              selected: {_mode},
-              onSelectionChanged: (selection) {
-                final mode = selection.single;
-                setState(() => _mode = mode);
-                widget.onModeChanged?.call(mode);
-              },
-            ),
-          ),
-        ),
-        if (_mode == TaskListMode.projects)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 8, 10),
-            child: Row(
-              children: [
-                Expanded(
-                  child: DropdownButtonFormField<String>(
-                    key: ValueKey(project?.id),
-                    isExpanded: true,
-                    initialValue: project?.id,
-                    decoration: const InputDecoration(
-                      labelText: 'Project',
-                      prefixIcon: Icon(Icons.folder_outlined),
-                    ),
-                    hint: const Text('No project selected',
-                        maxLines: 1, overflow: TextOverflow.ellipsis),
-                    items: [
-                      for (final item in model.projects)
-                        DropdownMenuItem(
-                            value: item.id,
-                            child: Text(item.name,
-                                maxLines: 1, overflow: TextOverflow.ellipsis)),
-                    ],
-                    onChanged: widget.onProjectSelected,
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Edit project',
-                  onPressed: model.connected && project != null
-                      ? widget.onEditProject
-                      : null,
-                  icon: const Icon(Icons.edit_outlined),
-                ),
-                IconButton(
-                  tooltip: 'Delete project',
-                  onPressed: model.connected && project != null
-                      ? widget.onDeleteProject
-                      : null,
-                  icon: const Icon(Icons.delete_outline),
-                ),
-              ],
-            ),
-          ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-          child: TextField(
-            controller: _search,
-            onChanged: (_) => setState(() {}),
-            decoration: const InputDecoration(
-              hintText: 'Search tasks',
-              prefixIcon: Icon(Icons.search),
-            ),
-          ),
-        ),
-        const Divider(height: 1),
-        Expanded(
-          child: !canShowTasks
-              ? const _ConnectPrompt()
-              : RefreshIndicator(
-                  onRefresh: model.connected
-                      ? widget.onRefresh ?? () async {}
-                      : () async {},
-                  child: ListView(
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    children: [
-                      if (_mode == TaskListMode.tasks) ...[
-                        const _SectionHeader(
-                          title: 'Recent tasks',
-                          subtitle: 'Newest activity first',
-                        ),
-                        if (recentTasks.isEmpty)
-                          const _EmptySection(message: 'No recent tasks')
-                        else
-                          for (final task in recentTasks)
-                            _TaskRow(
-                              task: task,
-                              selected: model.selectedTaskId == task.id,
-                              onTap: () => widget.onTaskSelected?.call(task.id),
-                            ),
-                        if (model.hasMoreRecentTasks ||
-                            model.loadingRecentTasks)
-                          _LoadMoreButton(
-                            key: const Key('load-more-recent'),
-                            loading: model.loadingRecentTasks,
-                            onPressed: model.connected
-                                ? widget.onLoadMoreRecentTasks
-                                : null,
-                          ),
-                      ] else ...[
-                        if (project == null)
-                          const _NoProjectSelected()
-                        else ...[
-                          _SectionHeader(
-                            title: project.name,
-                            subtitle: project.cwd,
-                          ),
-                          if (projectTasks.isEmpty && model.loadingProjectPage)
-                            const Padding(
-                              padding: EdgeInsets.all(24),
-                              child: Center(
-                                child: CircularProgressIndicator(
-                                  key: Key('project-head-progress'),
-                                ),
-                              ),
-                            )
-                          else if (projectTasks.isEmpty)
-                            const _EmptySection(
-                              message: 'No tasks in this project',
-                            )
-                          else
-                            for (final task in projectTasks)
-                              _TaskRow(
-                                task: task,
-                                selected: model.selectedTaskId == task.id,
-                                onTap: () =>
-                                    widget.onTaskSelected?.call(task.id),
-                              ),
-                          if (projectTasks.isNotEmpty &&
-                              (model.hasMoreProjectTasks ||
-                                  model.loadingProjectPage))
-                            _LoadMoreButton(
-                              key: const Key('load-more-project'),
-                              loading: model.loadingProjectPage,
-                              onPressed: model.connected
-                                  ? widget.onLoadMoreProjectTasks
-                                  : null,
-                            ),
-                        ],
-                        const Divider(height: 1),
-                        ExpansionTile(
-                          key: ValueKey(model.unassignedExpanded),
-                          initiallyExpanded: model.unassignedExpanded,
-                          leading: const Icon(Icons.inbox_outlined),
-                          title: const Text('Unassigned'),
-                          subtitle: Text(
-                            '${model.unassignedTasks.length} recent tasks',
-                          ),
-                          onExpansionChanged: (_) =>
-                              widget.onToggleUnassigned?.call(),
-                          children: [
-                            if (unassignedTasks.isEmpty)
-                              const _EmptySection(
-                                message:
-                                    'No unassigned tasks in recent history',
-                              )
-                            else
-                              for (final task in unassignedTasks)
-                                _TaskRow(
-                                  task: task,
-                                  selected: model.selectedTaskId == task.id,
-                                  onTap: () =>
-                                      widget.onTaskSelected?.call(task.id),
-                                ),
-                            if (model.hasMoreUnassignedTasks ||
-                                model.loadingUnassignedPage)
-                              _LoadMoreButton(
-                                key: const Key('load-more-unassigned'),
-                                loading: model.loadingUnassignedPage,
-                                onPressed: model.connected
-                                    ? widget.onLoadMoreUnassignedTasks
-                                    : null,
-                              ),
-                          ],
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-        ),
+        ],
       ],
+    );
+    return WorkspacePane(
+      connectionStatus: ConnectionBadge(phase: model.connectionPhase),
+      newConversationLabel: 'New task',
+      onNewConversation: model.connected && widget.onNewTask != null
+          ? () => widget.onNewTask!(_mode)
+          : null,
+      conversationsLabel: 'Tasks',
+      modeKey: const Key('task-list-mode'),
+      showProjects: _mode == TaskListMode.projects,
+      onShowProjectsChanged: (showProjects) {
+        final mode = showProjects ? TaskListMode.projects : TaskListMode.tasks;
+        setState(() => _mode = mode);
+        widget.onModeChanged?.call(mode);
+      },
+      actions: [
+        if (widget.onRefresh != null)
+          IconButton(
+            tooltip: 'Refresh tasks',
+            onPressed: model.connected ? refresh : null,
+            icon: const Icon(Icons.refresh),
+          ),
+        if (widget.onManageTasks != null)
+          IconButton(
+            tooltip: 'Manage tasks',
+            onPressed: model.connected ? widget.onManageTasks : null,
+            icon: const Icon(Icons.manage_search),
+          ),
+        if (widget.onAddProject != null)
+          IconButton(
+            tooltip: 'Add project',
+            onPressed: model.connected && _mode == TaskListMode.projects
+                ? widget.onAddProject
+                : null,
+            icon: const Icon(Icons.create_new_folder_outlined),
+          ),
+      ],
+      projectPicker: WorkspaceProjectPicker(
+        selectedId: project?.id,
+        projects: model.projects.map((item) => (id: item.id, name: item.name)),
+        onChanged: widget.onProjectSelected,
+      ),
+      projectActions: [
+        if (widget.onEditProject != null)
+          IconButton(
+            tooltip: 'Edit project',
+            onPressed: model.connected && project != null
+                ? widget.onEditProject
+                : null,
+            icon: const Icon(Icons.edit_outlined),
+          ),
+        if (widget.onDeleteProject != null)
+          IconButton(
+            tooltip: 'Delete project',
+            onPressed: model.connected && project != null
+                ? widget.onDeleteProject
+                : null,
+            icon: const Icon(Icons.delete_outline),
+          ),
+      ],
+      search: _search,
+      onSearchChanged: (_) => setState(() {}),
+      body: !canShowTasks
+          ? const _ConnectPrompt()
+          : refresh == null
+              ? list
+              : RefreshIndicator(
+                  onRefresh: refresh,
+                  notificationPredicate: (notification) =>
+                      model.connected &&
+                      defaultScrollNotificationPredicate(notification),
+                  child: list,
+                ),
     );
   }
 
@@ -702,19 +615,6 @@ class _TaskListPaneState extends State<TaskListPane> {
             task.cwd.toLowerCase().contains(query))
         .toList(growable: false);
   }
-}
-
-class _SectionHeader extends StatelessWidget {
-  const _SectionHeader({required this.title, required this.subtitle});
-
-  final String title;
-  final String subtitle;
-
-  @override
-  Widget build(BuildContext context) => ListTile(
-        title: Text(title, style: Theme.of(context).textTheme.titleMedium),
-        subtitle: Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis),
-      );
 }
 
 class _LoadMoreButton extends StatelessWidget {
@@ -739,18 +639,6 @@ class _LoadMoreButton extends StatelessWidget {
                 )
               : const Text('Load more'),
         ),
-      );
-}
-
-class _EmptySection extends StatelessWidget {
-  const _EmptySection({required this.message});
-
-  final String message;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-        padding: const EdgeInsets.all(24),
-        child: Center(child: Text(message)),
       );
 }
 
@@ -782,10 +670,10 @@ class _TaskRow extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context) => ListTile(
+  Widget build(BuildContext context) => WorkspaceConversationRow(
         selected: selected,
         leading: _StatusIcon(status: task.status),
-        title: Text(task.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        title: task.title,
         subtitle: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -800,7 +688,6 @@ class _TaskRow extends StatelessWidget {
               ),
           ],
         ),
-        trailing: const Icon(Icons.chevron_right),
         onTap: onTap,
       );
 }
@@ -818,11 +705,9 @@ class _StatusIcon extends StatelessWidget {
       TaskStatus.interrupted => Theme.of(context).colorScheme.secondary,
       _ => Theme.of(context).colorScheme.outline,
     };
-    return SizedBox.square(
-      dimension: 24,
-      child: status == TaskStatus.running
-          ? CircularProgressIndicator(strokeWidth: 2.5, color: color)
-          : Icon(Icons.circle_outlined, color: color, size: 20),
+    return WorkspaceActivityIcon(
+      running: status == TaskStatus.running,
+      color: color,
     );
   }
 }
@@ -835,22 +720,6 @@ class _ConnectPrompt extends StatelessWidget {
         child: Padding(
           padding: EdgeInsets.all(24),
           child: Text('Connect an SSH host to load its Codex tasks.'),
-        ),
-      );
-}
-
-class _NoTaskSelected extends StatelessWidget {
-  const _NoTaskSelected();
-
-  @override
-  Widget build(BuildContext context) => const Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.forum_outlined, size: 40),
-            SizedBox(height: 12),
-            Text('Select a task'),
-          ],
         ),
       );
 }

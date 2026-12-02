@@ -6,15 +6,18 @@ import 'package:flutter/material.dart';
 
 import '../../attachments.dart';
 import '../../diagnostics.dart';
+import '../../ui/widgets/conversation_composer.dart';
+import '../../ui/widgets/model_settings_button.dart';
+import '../../ui/widgets/timeline_item.dart' show TimelineActivityPanel;
 import '../controller/t3_app_controller.dart';
 import '../model/t3_queue_commands.dart';
+import '../model/t3_server_config.dart';
 import '../model/t3_shell_models.dart';
 import '../model/t3_thread_models.dart';
 import '../model/t3_turn_item.dart';
 import '../transport/t3_attachment_uploader.dart';
 import 'widgets/t3_attachment_strip.dart';
 import 'widgets/t3_model_picker_sheet.dart';
-import 'widgets/t3_provider_badge.dart';
 import 'widgets/t3_queue_panel.dart';
 import 'widgets/t3_turn_item_tile.dart';
 
@@ -53,9 +56,21 @@ class _T3ThreadViewState extends State<T3ThreadView> {
   final _attachments = <_PendingAttachment>[];
   bool _picking = false;
   bool _sending = false;
+  bool _updatingSettings = false;
+  T3ServerConfig? _settingsConfig;
+  _AcknowledgedSetting<T3ModelSelection>? _acknowledgedModel;
+  _AcknowledgedSetting<T3RuntimeMode>? _acknowledgedRuntimeMode;
+  _AcknowledgedSetting<T3InteractionMode>? _acknowledgedInteractionMode;
   int _nextAttachment = 0;
 
   T3AppController get _controller => widget.controller;
+  T3ThreadShell? get _reportedThread {
+    final projected = _controller.activeThreadState.projection?.thread;
+    return projected?.id == widget.threadId
+        ? projected
+        : _controller.shellState.threads[widget.threadId] ?? widget.thread;
+  }
+
   List<T3UploadedAttachment> get _readyAttachments => [
         for (final pending in _attachments)
           if (pending.draft.uploaded case final uploaded?) uploaded,
@@ -64,11 +79,39 @@ class _T3ThreadViewState extends State<T3ThreadView> {
   bool _canSend(String text) =>
       _controller.isConnected &&
       !_sending &&
+      !_updatingSettings &&
       !_picking &&
       _attachments.every(
         (item) => item.draft.status == T3DraftAttachmentStatus.ready,
       ) &&
       (text.trim().isNotEmpty || _attachments.isNotEmpty);
+
+  @override
+  void didUpdateWidget(T3ThreadView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final thread = widget.thread;
+    if (thread == null ||
+        oldWidget.threadId != widget.threadId ||
+        _controller.serverConfig != _settingsConfig) {
+      _clearAcknowledgedSettings();
+      return;
+    }
+    if (_acknowledgedModel?.resolve(thread.modelSelection) == null) {
+      _acknowledgedModel = null;
+    }
+    if (_acknowledgedRuntimeMode?.resolve(thread.runtimeMode) == null) {
+      _acknowledgedRuntimeMode = null;
+    }
+    if (_acknowledgedInteractionMode?.resolve(thread.interactionMode) == null) {
+      _acknowledgedInteractionMode = null;
+    }
+  }
+
+  void _clearAcknowledgedSettings() {
+    _acknowledgedModel = null;
+    _acknowledgedRuntimeMode = null;
+    _acknowledgedInteractionMode = null;
+  }
 
   @override
   void dispose() {
@@ -230,55 +273,144 @@ class _T3ThreadViewState extends State<T3ThreadView> {
     }
   }
 
+  T3ModelPickerResult _settingsFor(T3ThreadShell thread) {
+    final sameConfig = _settingsConfig == _controller.serverConfig;
+    return T3ModelPickerResult(
+      modelSelection: (sameConfig
+              ? _acknowledgedModel?.resolve(thread.modelSelection)
+              : null) ??
+          thread.modelSelection,
+      runtimeMode: (sameConfig
+              ? _acknowledgedRuntimeMode?.resolve(thread.runtimeMode)
+              : null) ??
+          thread.runtimeMode,
+      interactionMode: (sameConfig
+              ? _acknowledgedInteractionMode?.resolve(thread.interactionMode)
+              : null) ??
+          thread.interactionMode,
+    );
+  }
+
   Future<void> _changeModel(T3ThreadShell thread) =>
       _perform('update model and mode', () async {
-        final current = thread.modelSelection;
-        final providers = _controller.serverConfig!.providers;
+        final controller = _controller;
+        final config = controller.serverConfig;
+        if (config == null ||
+            !controller.isConnected ||
+            _sending ||
+            _updatingSettings) {
+          return;
+        }
+        final current = _settingsFor(_reportedThread ?? thread);
         FocusScope.of(context).unfocus();
         final selected = await showModalBottomSheet<T3ModelPickerResult>(
           context: context,
           isScrollControlled: true,
+          showDragHandle: true,
           builder: (_) => T3ModelPickerSheet(
-            providers: providers,
-            currentSelection: current,
-            currentRuntimeMode: thread.runtimeMode,
-            currentInteractionMode: thread.interactionMode,
+            providers: config.providers,
+            currentSelection: current.modelSelection,
+            currentRuntimeMode: current.runtimeMode,
+            currentInteractionMode: current.interactionMode,
           ),
         );
         if (!mounted || selected == null) return;
 
-        final model = selected.modelSelection;
-        if (model.instanceId != current.instanceId ||
-            model.model != current.model ||
-            !mapEquals(
-              {for (final option in current.options) option.id: option.value},
-              {for (final option in model.options) option.id: option.value},
-            )) {
-          await _controller.updateModelSelection(thread.id, model);
+        final changeModel =
+            !_sameModel(current.modelSelection, selected.modelSelection);
+        final changeRuntime = current.runtimeMode != selected.runtimeMode;
+        final changeInteraction =
+            current.interactionMode != selected.interactionMode;
+        if (!changeModel && !changeRuntime && !changeInteraction) return;
+
+        void requireCurrentThread() {
+          if (!mounted ||
+              !identical(_controller, controller) ||
+              controller.activeThreadId != thread.id ||
+              !identical(controller.serverConfig, config) ||
+              !controller.isConnected) {
+            throw StateError('The thread is no longer ready to update.');
+          }
         }
-        if (!mounted) return;
-        if (selected.runtimeMode != thread.runtimeMode) {
-          await _controller.updateRuntimeMode(thread.id, selected.runtimeMode);
+
+        requireCurrentThread();
+        final latest = _settingsFor(_reportedThread ?? thread);
+        if (!_sameModel(current.modelSelection, latest.modelSelection) ||
+            current.runtimeMode != latest.runtimeMode ||
+            current.interactionMode != latest.interactionMode) {
+          throw StateError('Thread settings changed. Reopen the picker.');
         }
-        if (!mounted) return;
-        if (selected.interactionMode != thread.interactionMode) {
-          await _controller.updateInteractionMode(
-            thread.id,
-            selected.interactionMode,
-          );
+
+        setState(() => _updatingSettings = true);
+        if (_settingsConfig != config) _clearAcknowledgedSettings();
+        _settingsConfig = config;
+        try {
+          if (changeModel) {
+            _acknowledgedModel = await _updateSetting(
+              selected.modelSelection,
+              (thread) => thread.modelSelection,
+              (value) => controller.updateModelSelection(thread.id, value),
+              equals: _sameModel,
+            );
+          }
+          if (changeRuntime) {
+            requireCurrentThread();
+            _acknowledgedRuntimeMode = await _updateSetting(
+              selected.runtimeMode,
+              (thread) => thread.runtimeMode,
+              (value) => controller.updateRuntimeMode(thread.id, value),
+            );
+          }
+          if (changeInteraction) {
+            requireCurrentThread();
+            _acknowledgedInteractionMode = await _updateSetting(
+              selected.interactionMode,
+              (thread) => thread.interactionMode,
+              (value) => controller.updateInteractionMode(thread.id, value),
+            );
+          }
+        } finally {
+          if (mounted) setState(() => _updatingSettings = false);
         }
       });
 
-  Future<void> _send(T3ThreadShell thread) async {
+  Future<_AcknowledgedSetting<T>?> _updateSetting<T>(
+    T selected,
+    T Function(T3ThreadShell) read,
+    Future<void> Function(T) update, {
+    bool Function(T, T)? equals,
+  }) async {
+    final before = _reportedThread;
+    await update(selected);
+    if (!mounted || before == null) return null;
+    final after = _reportedThread;
+    if (after == null || after.id != before.id) return null;
+    final reported = read(before);
+    final same = equals ?? (first, second) => first == second;
+    // Dispatch may finish before the thread stream publishes the change.
+    return same(reported, read(after))
+        ? _AcknowledgedSetting(reported, selected, same)
+        : null;
+  }
+
+  static bool _sameModel(T3ModelSelection first, T3ModelSelection second) =>
+      first.instanceId == second.instanceId &&
+      first.model == second.model &&
+      mapEquals(
+        {for (final option in first.options) option.id: option.value},
+        {for (final option in second.options) option.id: option.value},
+      );
+
+  Future<void> _send(T3ModelSelection selection) async {
     final draft = _draft.text;
     if (!_canSend(draft)) return;
     final attachments = _readyAttachments;
     setState(() => _sending = true);
     try {
       await _controller.sendMessage(
-        threadId: thread.id,
+        threadId: widget.threadId,
         text: draft,
-        modelSelection: thread.modelSelection,
+        modelSelection: selection,
         attachments: attachments,
       );
       if (mounted && _draft.text == draft) _draft.clear();
@@ -355,19 +487,36 @@ class _T3ThreadViewState extends State<T3ThreadView> {
     final requests = {
       for (final request in projection.runtimeRequests) request.id: request,
     };
+    final rows = _timelineRows(items);
+    final keys = [for (final row in rows) _timelineRowKey(row)];
     final indices = {
-      for (var i = 0; i < items.length; i++)
-        ValueKey(items[i].id): items.length - i - 1,
+      for (var i = 0; i < keys.length; i++) keys[i]: keys.length - i - 1,
     };
 
     return ListView.builder(
       reverse: true,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      itemCount: items.length + (canLoad ? 1 : 0),
+      itemCount: rows.length + (canLoad ? 1 : 0),
       findChildIndexCallback: (key) => indices[key],
       itemBuilder: (context, index) {
-        if (index < items.length) {
-          return _tile(items[items.length - index - 1], requests);
+        if (index < rows.length) {
+          final rowIndex = rows.length - index - 1;
+          final row = rows[rowIndex];
+          if (T3TurnItemTile.groupedActivityLabel(row.first) == null) {
+            return _tile(row.single, requests);
+          }
+          return TimelineActivityPanel(
+            key: keys[rowIndex],
+            labels: [
+              for (final item in row)
+                T3TurnItemTile.groupedActivityLabel(item)!,
+            ],
+            itemBuilder: (context, index) => T3TurnItemTile(
+              key: ValueKey(row[index].id),
+              item: row[index],
+              inActivityGroup: true,
+            ),
+          );
         }
         return Center(
           child: TextButton.icon(
@@ -386,69 +535,100 @@ class _T3ThreadViewState extends State<T3ThreadView> {
     );
   }
 
-  Widget _composer(T3ThreadShell? thread) {
+  List<List<T3TurnItem>> _timelineRows(List<T3TurnItem> items) {
+    final rows = <List<T3TurnItem>>[];
+    List<T3TurnItem>? activities;
+    for (final item in items) {
+      if (T3TurnItemTile.groupedActivityLabel(item) == null) {
+        rows.add([item]);
+        activities = null;
+      } else {
+        if (activities == null) {
+          activities = [];
+          rows.add(activities);
+        }
+        activities.add(item);
+      }
+    }
+    return rows;
+  }
+
+  Key _timelineRowKey(List<T3TurnItem> row) {
+    final first = row.first;
+    return T3TurnItemTile.groupedActivityLabel(first) == null
+        ? ValueKey(first.id)
+        : ValueKey(('activity', first.id));
+  }
+
+  Widget _composer(T3ThreadShell? thread, VoidCallback? onChangeModel) {
     final attachments = [for (final pending in _attachments) pending.draft];
-    return SafeArea(
-      top: false,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (attachments.isNotEmpty)
-              IgnorePointer(
-                ignoring: _sending,
-                child: T3AttachmentStrip(
-                  attachments: attachments,
-                  onRetry: _retryAttachment,
-                  onRemove: _removeAttachment,
-                ),
+    final settings = thread == null ? null : _settingsFor(thread);
+    final selection = settings?.modelSelection;
+    final providers =
+        _controller.serverConfig?.providers ?? const <T3Provider>[];
+    final provider = providers
+        .where((provider) => provider.instanceId == selection?.instanceId)
+        .firstOrNull;
+    final model = provider?.models
+        .where((model) => model.slug == selection?.model)
+        .firstOrNull;
+    final agentLabel = provider == null
+        ? selection?.instanceId ?? 'Model unavailable'
+        : t3AgentLabel(provider, providers);
+    final modelLabel = model?.name ?? selection?.model;
+
+    return ConversationComposer(
+      settings: ComposerSettingsBar(
+        child: Tooltip(
+          message: settings == null
+              ? agentLabel
+              : '$agentLabel · ${selection!.model} · '
+                  '${settings.runtimeMode.wire} · ${settings.interactionMode.wire}',
+          child: ModelSettingsButton(
+            buttonKey: const Key('t3-composer-settings'),
+            agentLabel: settings == null ? null : agentLabel,
+            label: settings == null
+                ? agentLabel
+                : '$modelLabel · ${settings.runtimeMode.wire} · '
+                    '${settings.interactionMode.wire}',
+            onPressed: onChangeModel,
+          ),
+        ),
+      ),
+      aboveInput: [
+        if (attachments.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: IgnorePointer(
+              ignoring: _sending,
+              child: T3AttachmentStrip(
+                attachments: attachments,
+                onRetry: _retryAttachment,
+                onRemove: _removeAttachment,
               ),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                PopupMenuButton<bool>(
-                  tooltip: 'Attach',
-                  icon: const Icon(Icons.attach_file),
-                  enabled: _controller.isConnected && !_sending && !_picking,
-                  onSelected: _pickAttachment,
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(value: true, child: Text('Attach image')),
-                    PopupMenuItem(value: false, child: Text('Attach file')),
-                  ],
-                ),
-                Expanded(
-                  child: TextField(
-                    controller: _draft,
-                    keyboardType: TextInputType.multiline,
-                    minLines: 1,
-                    maxLines: 5,
-                    textInputAction: TextInputAction.newline,
-                    textCapitalization: TextCapitalization.sentences,
-                    decoration: const InputDecoration(
-                      hintText: 'Message T3',
-                      isDense: true,
-                      contentPadding: EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 10,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                ValueListenableBuilder(
-                  valueListenable: _draft,
-                  builder: (context, draft, _) => IconButton.filled(
-                    tooltip: 'Send message',
-                    onPressed: thread != null && _canSend(draft.text)
-                        ? () => _send(thread)
-                        : null,
-                    icon: const Icon(Icons.arrow_upward),
-                  ),
-                ),
-              ],
             ),
-          ],
+          ),
+        if (_updatingSettings) const LinearProgressIndicator(minHeight: 2),
+      ],
+      attach: PopupMenuButton<bool>(
+        tooltip: 'Attach',
+        icon: const Icon(Icons.attach_file),
+        enabled: _controller.isConnected && !_sending && !_picking,
+        onSelected: _pickAttachment,
+        itemBuilder: (_) => const [
+          PopupMenuItem(value: true, child: Text('Attach image')),
+          PopupMenuItem(value: false, child: Text('Attach file')),
+        ],
+      ),
+      input: ComposerTextField(controller: _draft, hint: 'Message T3'),
+      send: ValueListenableBuilder(
+        valueListenable: _draft,
+        builder: (context, draft, _) => IconButton.filled(
+          tooltip: 'Send message',
+          onPressed: selection != null && _canSend(draft.text)
+              ? () => _send(selection)
+              : null,
+          icon: const Icon(Icons.arrow_upward),
         ),
       ),
     );
@@ -462,6 +642,13 @@ class _T3ThreadViewState extends State<T3ThreadView> {
     final projection = state.projection;
     final run = state.activeRun;
     final threadId = widget.threadId;
+    final changeModel = thread != null &&
+            connected &&
+            _controller.serverConfig != null &&
+            !_sending &&
+            !_updatingSettings
+        ? () => _changeModel(thread)
+        : null;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -470,7 +657,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
           thread: thread,
           connected: connected,
           onBack: widget.onBack,
-          onChangeModel: thread == null ? null : () => _changeModel(thread),
+          onChangeModel: changeModel,
           hasActiveRun: run != null,
           onInterrupt: () => _perform(
             'stop run',
@@ -507,7 +694,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
               _controller.cancelQueuedRun(threadId: threadId, runId: runId),
           onResumeQueue: () => _controller.resumeQueue(threadId),
         ),
-        _composer(thread),
+        _composer(thread, changeModel),
       ],
     );
   }
@@ -537,8 +724,6 @@ class _ThreadHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final current = thread;
-
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 10, 12),
       child: Row(
@@ -550,42 +735,11 @@ class _ThreadHeader extends StatelessWidget {
               icon: const Icon(Icons.arrow_back),
             ),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  current?.title ?? 'Thread',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.titleMedium,
-                ),
-                if (current != null)
-                  InkWell(
-                    onTap: connected ? onChangeModel : null,
-                    child: Row(
-                      children: [
-                        Flexible(
-                          child: T3ProviderBadge(
-                            providerInstanceId: current.providerInstanceId,
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Flexible(
-                          flex: 2,
-                          child: Text(
-                            '${current.modelSelection.model} · '
-                            '${current.runtimeMode.wire} · ${current.interactionMode.wire}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodySmall,
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        const Icon(Icons.tune, size: 14),
-                      ],
-                    ),
-                  ),
-              ],
+            child: Text(
+              thread?.title ?? 'Thread',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.titleMedium,
             ),
           ),
           if (hasActiveRun)
@@ -603,10 +757,11 @@ class _ThreadHeader extends StatelessWidget {
               _ThreadAction.forceStop => onForceStop(),
             },
             itemBuilder: (_) => [
-              if (current != null)
-                const PopupMenuItem(
+              if (thread != null)
+                PopupMenuItem(
                   value: _ThreadAction.model,
-                  child: Text('Model & mode'),
+                  enabled: onChangeModel != null,
+                  child: const Text('Model & mode'),
                 ),
               const PopupMenuItem(
                 value: _ThreadAction.openWebUi,
@@ -622,6 +777,16 @@ class _ThreadHeader extends StatelessWidget {
       ),
     );
   }
+}
+
+final class _AcknowledgedSetting<T> {
+  const _AcknowledgedSetting(this.reported, this.selected, this.equals);
+
+  final T reported;
+  final T selected;
+  final bool Function(T, T) equals;
+
+  T? resolve(T current) => equals(current, reported) ? selected : null;
 }
 
 final class _PendingAttachment {

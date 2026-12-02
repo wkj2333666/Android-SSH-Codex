@@ -74,7 +74,6 @@ class TimelineActivityGroup extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final count = items.length;
     final targets = <String, SubagentReference>{};
     for (final item in items) {
       for (final agent in item.subagents) {
@@ -89,35 +88,13 @@ class TimelineActivityGroup extends StatelessWidget {
     return ImagePreviewScope(
         loadImage: loadImage,
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 3),
-            child: Card(
-              key: const Key('activity-group'),
-              margin: EdgeInsets.zero,
-              clipBehavior: Clip.antiAlias,
-              child: ExpansionTile(
-                dense: true,
-                visualDensity: const VisualDensity(vertical: -3),
-                leading: const Icon(Icons.build_circle_outlined, size: 19),
-                title: Text('$count work ${count == 1 ? 'event' : 'events'}'),
-                subtitle: Text(
-                  items
-                      .map((item) => item.title ?? _activityLabel(item))
-                      .join(' · '),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                childrenPadding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-                children: [
-                  _ActivityViewport(
-                    itemCount: items.length,
-                    itemBuilder: (context, index) => _CompactActivityRow(
-                      key: PageStorageKey('activity-${items[index].id}'),
-                      item: items[index],
-                    ),
-                  ),
-                ],
-              ),
+          TimelineActivityPanel(
+            labels: [
+              for (final item in items) item.title ?? _activityLabel(item)
+            ],
+            itemBuilder: (context, index) => _CompactActivityRow(
+              key: PageStorageKey('activity-${items[index].id}'),
+              item: items[index],
             ),
           ),
           if (targets.isNotEmpty)
@@ -132,6 +109,45 @@ class TimelineActivityGroup extends StatelessWidget {
                   copyText: copyMessageText,
                   loadImage: loadImage),
         ]));
+  }
+}
+
+class TimelineActivityPanel extends StatelessWidget {
+  const TimelineActivityPanel({
+    required this.labels,
+    required this.itemBuilder,
+    super.key,
+  });
+
+  final List<String> labels;
+  final IndexedWidgetBuilder itemBuilder;
+
+  @override
+  Widget build(BuildContext context) {
+    final count = labels.length;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Card(
+        key: const Key('activity-group'),
+        margin: EdgeInsets.zero,
+        clipBehavior: Clip.antiAlias,
+        child: ExpansionTile(
+          dense: true,
+          visualDensity: const VisualDensity(vertical: -3),
+          leading: const Icon(Icons.build_circle_outlined, size: 19),
+          title: Text('$count work ${count == 1 ? 'event' : 'events'}'),
+          subtitle: Text(
+            labels.join(' · '),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          childrenPadding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+          children: [
+            _ActivityViewport(itemCount: count, itemBuilder: itemBuilder),
+          ],
+        ),
+      ),
+    );
   }
 }
 
@@ -308,13 +324,64 @@ class _Message extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final user = item.kind == TaskItemKind.user;
-    final colors = Theme.of(context).colorScheme;
-    final sending = user && item.status == 'sending';
     final content = user
         ? parseAttachmentMessage(item.text, item.attachments)
         : AttachmentMessage(item.text, item.attachments);
     final copyableText = user ? content.text : _copyableMessageText(item);
     final agentText = questionMessageBody(item.text, item.questions);
+    return TimelineMessageBubble(
+      user: user,
+      sending: user && item.status == 'sending',
+      copyableText: copyableText,
+      copyText: copyText,
+      onTurnAction: onTurnAction,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: user ? MainAxisSize.min : MainAxisSize.max,
+        children: [
+          for (final attachment in content.attachments)
+            _AttachmentCard(
+              attachment: attachment,
+              copyText: copyText,
+              loadImage: loadImage,
+            ),
+          if (user && content.text.trim().isNotEmpty)
+            MarkdownContent(text: content.text, copyText: copyText),
+          if (!user && agentText.trim().isNotEmpty)
+            CodexDirectiveContent(text: agentText, copyText: copyText),
+          if (!user && item.questions.isNotEmpty)
+            TaskQuestionPanel(
+              key: ValueKey('questions-${item.id}'),
+              questions: item.questions,
+              onSubmit: onAnswerQuestions,
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class TimelineMessageBubble extends StatelessWidget {
+  const TimelineMessageBubble({
+    required this.user,
+    required this.copyableText,
+    required this.child,
+    this.copyText = copyMessageText,
+    this.sending = false,
+    this.onTurnAction,
+    super.key,
+  });
+
+  final bool user;
+  final String copyableText;
+  final Widget child;
+  final MessageTextCopier copyText;
+  final bool sending;
+  final VoidCallback? onTurnAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
     return Align(
       alignment: user ? Alignment.centerRight : Alignment.centerLeft,
       child: Container(
@@ -330,42 +397,7 @@ class _Message extends StatelessWidget {
           crossAxisAlignment:
               user ? CrossAxisAlignment.end : CrossAxisAlignment.start,
           children: [
-            if (user)
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  for (final attachment in content.attachments)
-                    _AttachmentCard(
-                        attachment: attachment,
-                        copyText: copyText,
-                        loadImage: loadImage),
-                  if (content.text.trim().isNotEmpty)
-                    MarkdownContent(text: content.text, copyText: copyText),
-                ],
-              )
-            else
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  for (final attachment in item.attachments)
-                    _AttachmentCard(
-                        attachment: attachment,
-                        copyText: copyText,
-                        loadImage: loadImage),
-                  if (agentText.trim().isNotEmpty)
-                    CodexDirectiveContent(
-                      text: agentText,
-                      copyText: copyText,
-                    ),
-                  if (item.questions.isNotEmpty)
-                    TaskQuestionPanel(
-                      key: ValueKey('questions-${item.id}'),
-                      questions: item.questions,
-                      onSubmit: onAnswerQuestions,
-                    ),
-                ],
-              ),
+            child,
             if (sending || copyableText.isNotEmpty || onTurnAction != null) ...[
               const SizedBox(height: 4),
               Row(

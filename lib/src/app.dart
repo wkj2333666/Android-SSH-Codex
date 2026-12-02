@@ -4,11 +4,13 @@ import 'app_controller.dart';
 import 'attachments.dart';
 import 'connection_lifecycle.dart';
 import 'diagnostics.dart';
+import 'ui/app_theme.dart';
 import 'ui/downloads_view.dart';
 import 'ui/hosts_view.dart';
 import 'ui/tasks_view.dart';
 import 'ui/port_forwards_view.dart';
 import 'ui/widgets/remote_port_link_scope.dart';
+import 'ui/widgets/workspace_navigation.dart';
 
 class AndroidSshCodexApp extends StatefulWidget {
   const AndroidSshCodexApp({required this.controller, super.key});
@@ -43,40 +45,11 @@ class _AndroidSshCodexAppState extends State<AndroidSshCodexApp> {
   Widget build(BuildContext context) => MaterialApp(
         title: 'Android SSH Codex',
         debugShowCheckedModeBanner: false,
-        theme: _theme(Brightness.light),
-        darkTheme: _theme(Brightness.dark),
+        theme: buildAppTheme(Brightness.light),
+        darkTheme: buildAppTheme(Brightness.dark),
         themeMode: ThemeMode.system,
         home: _Workspace(controller: widget.controller),
       );
-}
-
-ThemeData _theme(Brightness brightness) {
-  final dark = brightness == Brightness.dark;
-  final scheme = ColorScheme.fromSeed(
-    seedColor: const Color(0xFF147D76),
-    brightness: brightness,
-    primary: dark ? const Color(0xFF66D4C9) : const Color(0xFF096B64),
-    secondary: dark ? const Color(0xFFFFB4A5) : const Color(0xFFA43F2B),
-    surface: dark ? const Color(0xFF171A1C) : const Color(0xFFF8FAF9),
-  );
-  return ThemeData(
-    useMaterial3: true,
-    colorScheme: scheme,
-    scaffoldBackgroundColor: scheme.surface,
-    dividerColor: scheme.outlineVariant.withValues(alpha: 0.7),
-    cardTheme: CardThemeData(
-      elevation: 0,
-      margin: EdgeInsets.zero,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(8),
-        side: BorderSide(color: scheme.outlineVariant),
-      ),
-    ),
-    inputDecorationTheme: const InputDecorationTheme(
-      border: OutlineInputBorder(),
-      isDense: true,
-    ),
-  );
 }
 
 class _Workspace extends StatelessWidget {
@@ -88,7 +61,22 @@ class _Workspace extends StatelessWidget {
   Widget build(BuildContext context) => AnimatedBuilder(
         animation: controller,
         builder: (context, _) {
-          final wide = MediaQuery.sizeOf(context).width >= 800;
+          final wide = isWideWorkspace(context);
+          final actions = [
+            if (Attachments.supported) DownloadsAction(controller: controller),
+            _PortsAction(controller: controller),
+            if (Diagnostics.supported) const _DiagnosticExport(),
+            _ConnectionAction(controller: controller),
+          ];
+          WorkspaceNavigation navigation({List<Widget>? desktopActions}) =>
+              WorkspaceNavigation(
+                appLabel: 'Remote Codex',
+                conversationsLabel: 'Tasks',
+                selectedIndex: controller.section.index,
+                onSelected: (index) =>
+                    controller.selectSection(AppSection.values[index]),
+                desktopActions: desktopActions,
+              );
           return RemotePortLinkScope(
               onOpen: (context, uri, opener) =>
                   openRemotePortLink(context, controller, uri, opener),
@@ -99,19 +87,12 @@ class _Workspace extends StatelessWidget {
                         ? null
                         : AppBar(
                             title: const Text('Remote Codex'),
-                            actions: [
-                              if (Attachments.supported)
-                                DownloadsAction(controller: controller),
-                              _PortsAction(controller: controller),
-                              if (Diagnostics.supported)
-                                const _DiagnosticExport(),
-                              _ConnectionAction(controller: controller),
-                            ],
+                            actions: actions,
                           ),
                     body: wide
                         ? Row(
                             children: [
-                              _DesktopNavigation(controller: controller),
+                              navigation(desktopActions: actions),
                               const VerticalDivider(width: 1),
                               Expanded(child: _section(controller)),
                             ],
@@ -121,24 +102,7 @@ class _Workspace extends StatelessWidget {
                             (controller.section == AppSection.tasks &&
                                 controller.selectedTask != null)
                         ? null
-                        : NavigationBar(
-                            height: 56,
-                            selectedIndex: controller.section.index,
-                            onDestinationSelected: (index) => controller
-                                .selectSection(AppSection.values[index]),
-                            destinations: const [
-                              NavigationDestination(
-                                icon: Icon(Icons.dns_outlined),
-                                selectedIcon: Icon(Icons.dns),
-                                label: 'Hosts',
-                              ),
-                              NavigationDestination(
-                                icon: Icon(Icons.forum_outlined),
-                                selectedIcon: Icon(Icons.forum),
-                                label: 'Tasks',
-                              ),
-                            ],
-                          ),
+                        : navigation(),
                   ),
                   if (controller.error != null)
                     _ErrorBanner(
@@ -154,55 +118,6 @@ class _Workspace extends StatelessWidget {
         AppSection.hosts => HostsView(controller: controller),
         AppSection.tasks => TasksWorkspace(controller: controller),
       };
-}
-
-class _DesktopNavigation extends StatelessWidget {
-  const _DesktopNavigation({required this.controller});
-
-  final AppController controller;
-
-  @override
-  Widget build(BuildContext context) => SizedBox(
-        key: const Key('compact-navigation'),
-        width: 72,
-        child: SafeArea(
-          child: SingleChildScrollView(
-            child: Column(
-              children: [
-                const SizedBox(height: 12),
-                const Tooltip(
-                  message: 'Remote Codex',
-                  child: Padding(
-                    padding: EdgeInsets.all(12),
-                    child: Icon(Icons.terminal, size: 22),
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Hosts',
-                  icon: const Icon(Icons.dns_outlined),
-                  selectedIcon: const Icon(Icons.dns),
-                  isSelected: controller.section == AppSection.hosts,
-                  onPressed: () => controller.selectSection(AppSection.hosts),
-                ),
-                IconButton(
-                  tooltip: 'Tasks',
-                  icon: const Icon(Icons.forum_outlined),
-                  selectedIcon: const Icon(Icons.forum),
-                  isSelected: controller.section == AppSection.tasks,
-                  onPressed: () => controller.selectSection(AppSection.tasks),
-                ),
-                const Divider(indent: 12, endIndent: 12),
-                if (Attachments.supported)
-                  DownloadsAction(controller: controller),
-                _PortsAction(controller: controller),
-                if (Diagnostics.supported) const _DiagnosticExport(),
-                _ConnectionAction(controller: controller),
-                const SizedBox(height: 12),
-              ],
-            ),
-          ),
-        ),
-      );
 }
 
 class _PortsAction extends StatelessWidget {

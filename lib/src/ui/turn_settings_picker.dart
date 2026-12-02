@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../protocol/codex_remote_api.dart';
 import '../account_usage.dart';
 import 'widgets/account_usage_panel.dart';
+import 'widgets/model_settings_button.dart';
 
 import '../tasks/turn_settings.dart';
 
@@ -48,43 +49,27 @@ class TurnSettingsPicker extends StatelessWidget {
         ? 'Model unavailable'
         : '${model?.displayName ?? settings.model} · '
             '${settings.effort ?? 'Effort unavailable'}$speed';
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: OutlinedButton(
-        key: const Key('turn-settings-selector'),
-        style: OutlinedButton.styleFrom(
-          visualDensity: VisualDensity.compact,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-        ),
-        onPressed: enabled && (models.isNotEmpty || accountUsage != null)
-            ? () async {
-                FocusScope.of(context).unfocus();
-                if (accountUsage != null) unawaited(accountUsage!.refresh());
-                final selection = await showModalBottomSheet<TurnSettings>(
-                  context: context,
-                  isScrollControlled: true,
-                  showDragHandle: true,
-                  builder: (_) => _TurnSettingsSheet(
-                      models: models,
-                      value: settings,
-                      inheritedServiceTier: inheritedServiceTier,
-                      useCatalogDefault: useCatalogDefault,
-                      accountUsage: accountUsage),
-                );
-                if (context.mounted && selection != null) onChanged(selection);
-              }
-            : null,
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Icon(Icons.memory_outlined, size: 18),
-            const SizedBox(width: 8),
-            Flexible(child: Text(label, overflow: TextOverflow.ellipsis)),
-            const SizedBox(width: 4),
-            const Icon(Icons.expand_more, size: 18),
-          ],
-        ),
-      ),
+    return ModelSettingsButton(
+      buttonKey: const Key('turn-settings-selector'),
+      label: label,
+      onPressed: enabled && (models.isNotEmpty || accountUsage != null)
+          ? () async {
+              FocusScope.of(context).unfocus();
+              if (accountUsage != null) unawaited(accountUsage!.refresh());
+              final selection = await showModalBottomSheet<TurnSettings>(
+                context: context,
+                isScrollControlled: true,
+                showDragHandle: true,
+                builder: (_) => _TurnSettingsSheet(
+                    models: models,
+                    value: settings,
+                    inheritedServiceTier: inheritedServiceTier,
+                    useCatalogDefault: useCatalogDefault,
+                    accountUsage: accountUsage),
+              );
+              if (context.mounted && selection != null) onChanged(selection);
+            }
+          : null,
     );
   }
 }

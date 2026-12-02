@@ -4,6 +4,8 @@ import 'package:android_ssh_codex/src/app_controller.dart';
 import 'package:android_ssh_codex/src/protocol/json_rpc_client.dart';
 import 'package:android_ssh_codex/src/protocol/rpc_transport.dart';
 import 'package:android_ssh_codex/src/ui/tasks_view.dart';
+import 'package:android_ssh_codex/src/ui/widgets/model_settings_button.dart';
+import 'package:android_ssh_codex/src/ui/widgets/new_session_dialog.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -57,6 +59,13 @@ void main() {
         home: Scaffold(body: TasksWorkspace(controller: controller))));
     await tester.tap(find.byTooltip('New task'));
     await tester.pumpAndSettle();
+    expect(find.byType(NewSessionDialog), findsOneWidget);
+    expect(
+      tester
+          .widget<ModelSettingsButton>(find.byType(ModelSettingsButton))
+          .agentLabel,
+      isNull,
+    );
     await tester.tap(find.text('Start'));
     await tester.pumpAndSettle();
     expect(find.text('Enter a task message.'), findsOneWidget);
