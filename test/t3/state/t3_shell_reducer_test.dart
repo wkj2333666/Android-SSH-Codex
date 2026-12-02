@@ -95,6 +95,23 @@ Map<String, Object?> _snapshot(int sequence, {bool populated = true}) => {
       },
     };
 
+Map<String, Object?> _enrichment(
+  int sequence,
+  List<Map<String, Object?>> projects, {
+  List<Object?> roots = const ['/repo/a'],
+}) =>
+    {
+      'kind': 'snapshot',
+      'resolvedRepositoryIdentityRoots': roots,
+      'snapshot': {
+        'schemaVersion': 2,
+        'snapshotSequence': sequence,
+        'projects': projects,
+        'threads': [],
+        'archivedThreads': [],
+      },
+    };
+
 void main() {
   test('snapshot replaces shell collections and synchronized marks catch-up',
       () {
@@ -125,6 +142,97 @@ void main() {
     expect(replacement.threads, isEmpty);
     expect(replacement.archivedThreads, isEmpty);
     expect(replacement.isSynchronized, isFalse);
+  });
+
+  test('initial shell enrichment preserves all threads and other projects', () {
+    final projectA = {..._project, 'workspaceRoot': '/repo/a'};
+    final projectB = {
+      ..._project,
+      'id': 'project-2',
+      'workspaceRoot': '/repo/b',
+    };
+    final initial = T3ShellReducer.apply(T3ShellState(), {
+      'kind': 'snapshot',
+      'snapshot': {
+        'schemaVersion': 2,
+        'snapshotSequence': 10,
+        'projects': [projectA, projectB],
+        'threads': [
+          _thread('thread-1'),
+          _thread('thread-2'),
+          {..._thread('thread-3'), 'projectId': 'project-2'},
+        ],
+        'archivedThreads': [],
+      },
+    });
+    final enriched = T3ShellReducer.apply(
+      initial,
+      _enrichment(10, [
+        {...projectA, 'title': 'Updated Workspace'},
+      ]),
+    );
+    expect(enriched.isSynchronized, isFalse);
+
+    final synchronized =
+        T3ShellReducer.apply(enriched, {'kind': 'synchronized'});
+    expect(synchronized.threads.keys,
+        unorderedEquals(['thread-1', 'thread-2', 'thread-3']));
+    expect(synchronized.threads, same(initial.threads));
+    expect(synchronized.projects.keys,
+        unorderedEquals(['project-1', 'project-2']));
+    expect(synchronized.projects['project-1']?.title, 'Updated Workspace');
+    expect(synchronized.projects['project-2'],
+        same(initial.projects['project-2']));
+    expect(synchronized.snapshotSequence, 10);
+    expect(synchronized.isSynchronized, isTrue);
+  });
+
+  test('live shell enrichment matches by ID and workspace root', () {
+    final snapshot = T3ShellReducer.apply(T3ShellState(), _snapshot(10));
+    final projectB = {
+      ..._project,
+      'id': 'project-2',
+      'workspaceRoot': '/repo/b',
+    };
+    final withProjectB = T3ShellReducer.apply(snapshot, {
+      'kind': 'project.updated',
+      'sequence': 11,
+      'project': projectB,
+    });
+    final synchronized =
+        T3ShellReducer.apply(withProjectB, {'kind': 'synchronized'});
+    final enriched = T3ShellReducer.apply(
+      synchronized,
+      _enrichment(12, [
+        {..._project, 'title': 'Updated Workspace'},
+        {...projectB, 'title': 'Stale Workspace', 'workspaceRoot': '/repo/old'},
+        {..._project, 'id': 'missing-project'},
+      ], roots: [
+        _project['workspaceRoot'],
+        '/repo/old'
+      ]),
+    );
+
+    expect(enriched.projects.keys, unorderedEquals(['project-1', 'project-2']));
+    expect(enriched.projects['project-1']?.title, 'Updated Workspace');
+    expect(enriched.projects['project-2'],
+        same(synchronized.projects['project-2']));
+    expect(enriched.snapshotSequence, 11);
+    expect(enriched.threads, same(synchronized.threads));
+    expect(enriched.archivedThreads, same(synchronized.archivedThreads));
+    expect(enriched.isSynchronized, isTrue);
+    expect(() => enriched.projects.clear(), throwsUnsupportedError);
+  });
+
+  test('snapshot-required leaves the shell state unchanged', () {
+    final snapshot = T3ShellReducer.apply(T3ShellState(), _snapshot(10));
+    final synchronized =
+        T3ShellReducer.apply(snapshot, {'kind': 'synchronized'});
+
+    expect(
+      T3ShellReducer.apply(synchronized, {'kind': 'snapshot-required'}),
+      same(synchronized),
+    );
   });
 
   test(
@@ -214,6 +322,20 @@ void main() {
     final schemaError = throwsA(isA<T3SchemaException>());
     for (final invalid in <Map<String, Object?>>[
       {'kind': 1},
+      _enrichment(1, [_project], roots: [1]),
+      for (final field in ['threads', 'archivedThreads'])
+        {
+          'kind': 'snapshot',
+          'resolvedRepositoryIdentityRoots': ['/repo/a'],
+          'snapshot': {
+            'schemaVersion': 2,
+            'snapshotSequence': 1,
+            'projects': [],
+            'threads': [],
+            'archivedThreads': [],
+            field: [<String, Object?>{}],
+          },
+        },
       {'kind': 'project.removed', 'projectId': 'project-1'},
       {'kind': 'project.removed', 'sequence': '1', 'projectId': 'project-1'},
       {'kind': 'project.removed', 'sequence': 1},
