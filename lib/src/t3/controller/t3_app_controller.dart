@@ -231,14 +231,20 @@ final class T3AppController extends ChangeNotifier {
           : a.title.toLowerCase().compareTo(b.title.toLowerCase());
     });
 
+  T3ProjectShell? projectById(String id) => shellState.projects[id];
+
+  List<T3ThreadShell> get recentThreads => shellState.threads.values
+      .where((thread) =>
+          thread.archivedAt == null &&
+          projectById(thread.projectId)?.archivedAt == null)
+      .toList()
+    ..sort(_compareThreads);
+
   List<T3ThreadShell> threadsForProject(String projectId) =>
       shellState.threads.values
           .where((thread) => thread.projectId == projectId)
           .toList()
-        ..sort((a, b) {
-          final pinned = _pinnedFirst(a.pinnedAt, b.pinnedAt);
-          return pinned != 0 ? pinned : b.updatedAt.compareTo(a.updatedAt);
-        });
+        ..sort(_compareThreads);
 
   Future<void> initialize() async {
     final store = _store;
@@ -754,16 +760,28 @@ final class T3AppController extends ChangeNotifier {
     final session = _requireConnection();
     if (threadId == _activeThreadId) return;
     final revision = ++_threadRevision;
-    _activeThreadId = threadId;
-    _activeThreadState = const T3ThreadStreamState();
-    _historyLoad = null;
-    final cancellation = session.thread?.cancel();
-    session.thread = null;
+    final cancellation = _resetActiveThread(threadId);
     _changed();
     await cancellation;
     if (_session == session && revision == _threadRevision) {
       _subscribeThread(session);
     }
+  }
+
+  void clearActiveThread() {
+    ++_threadRevision;
+    unawaited(_resetActiveThread(null));
+    _changed();
+  }
+
+  Future<void>? _resetActiveThread(String? threadId) {
+    _activeThreadId = threadId;
+    _activeThreadState = const T3ThreadStreamState();
+    _historyLoad = null;
+    final session = _session;
+    final cancellation = session?.thread?.cancel();
+    session?.thread = null;
+    return cancellation;
   }
 
   void _subscribeThread(_T3Session session) {
@@ -1131,6 +1149,11 @@ bool _lostSocket(_T3Session session, Object error) =>
 
 int _pinnedFirst(DateTime? a, DateTime? b) =>
     (a == null ? 1 : 0).compareTo(b == null ? 1 : 0);
+
+int _compareThreads(T3ThreadShell a, T3ThreadShell b) {
+  final pinned = _pinnedFirst(a.pinnedAt, b.pinnedAt);
+  return pinned != 0 ? pinned : b.updatedAt.compareTo(a.updatedAt);
+}
 
 Future<T3Tunnel> _defaultTunnel(
     {required PortForwardOpener openForward, required int remotePort}) async {

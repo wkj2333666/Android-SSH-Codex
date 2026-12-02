@@ -35,6 +35,7 @@ abstract final class T3ShellReducer {
     final wire = T3Wire(rawStreamItem, 'ShellStreamItem');
     final kind = wire.literal('kind', const [
       'snapshot',
+      'snapshot-required',
       'synchronized',
       'project.updated',
       'project.removed',
@@ -42,6 +43,7 @@ abstract final class T3ShellReducer {
       'thread.removed',
     ]);
 
+    if (kind == 'snapshot-required') return state;
     if (kind == 'synchronized') {
       return state.isSynchronized
           ? state
@@ -57,15 +59,33 @@ abstract final class T3ShellReducer {
       final snapshot = wire.object('snapshot');
       final sequence = snapshot.integer('snapshotSequence');
       snapshot.integer('schemaVersion', minimum: 1);
+      final projects = snapshot.objects(
+          'projects', (row) => T3ProjectShell.fromJson(row.json));
+      final threads = _threads(snapshot, 'threads');
+      final archivedThreads = _threads(snapshot, 'archivedThreads');
+      if (rawStreamItem.containsKey('resolvedRepositoryIdentityRoots') &&
+          rawStreamItem['resolvedRepositoryIdentityRoots'] != null) {
+        wire.list('resolvedRepositoryIdentityRoots', T3Wire.asString);
+        final mergedProjects = Map<String, T3ProjectShell>.unmodifiable({
+          ...state.projects,
+          for (final project in projects)
+            if (state.projects[project.id]?.workspaceRoot ==
+                project.workspaceRoot)
+              project.id: project,
+        });
+        return T3ShellState._(
+          state.snapshotSequence,
+          mergedProjects,
+          state.threads,
+          state.archivedThreads,
+          state.isSynchronized,
+        );
+      }
       return T3ShellState(
         snapshotSequence: sequence,
-        projects: {
-          for (final project in snapshot.objects(
-              'projects', (row) => T3ProjectShell.fromJson(row.json)))
-            project.id: project,
-        },
-        threads: _threads(snapshot, 'threads'),
-        archivedThreads: _threads(snapshot, 'archivedThreads'),
+        projects: {for (final project in projects) project.id: project},
+        threads: threads,
+        archivedThreads: archivedThreads,
       );
     }
 

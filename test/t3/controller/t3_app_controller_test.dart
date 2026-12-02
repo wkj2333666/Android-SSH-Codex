@@ -558,6 +558,93 @@ void main() {
     expect(h.keepAlive.isEnabled, isFalse);
   });
 
+  _test('retains threads when one shell chunk includes initial enrichment',
+      (h) async {
+    final c = h.controller;
+    await h.connect();
+    h.sockets.single.chunk('orchestration.subscribeShell', [
+      _shellSnapshot,
+      _shellEnrichment,
+      {'kind': 'synchronized'},
+    ]);
+    await pumpEventQueue(times: 1);
+
+    expect(c.shellState.threads.keys,
+        unorderedEquals(['thread-1', 'recent-thread', 'pinned-thread']));
+    expect(c.shellState.projects.keys,
+        unorderedEquals(['project-1', 'pinned', 'alpha', 'archived']));
+    expect(c.shellState.projects['project-1']?.title, 'Updated Workspace');
+    expect(c.shellState.snapshotSequence, 8);
+    expect(c.shellState.isSynchronized, isTrue);
+    expect(c.isConnected, isTrue);
+    expect(c.lastError, isNull);
+  });
+
+  _test('reports malformed enrichment as a shell schema error', (h) async {
+    final c = h.controller;
+    await h.connect();
+    h.sockets.single.chunk('orchestration.subscribeShell', [
+      _shellSnapshot,
+      {
+        ..._shellEnrichment,
+        'resolvedRepositoryIdentityRoots': [1]
+      },
+    ]);
+    await pumpEventQueue(times: 1);
+
+    expect(c.phase, T3ConnectionPhase.disconnected);
+    expect(c.lastError?.stage, T3ConnectionStage.shell);
+    expect(
+      c.lastError?.rawError,
+      isA<T3SchemaException>().having((error) => error.path, 'path',
+          'ShellStreamItem.resolvedRepositoryIdentityRoots[0]'),
+    );
+    expect(c.shellState.threads, hasLength(3));
+  });
+
+  _test('looks up projects and sorts recent active threads across projects',
+      (h) async {
+    final c = h.controller;
+    await h.connect();
+    h.sockets.single.chunk('orchestration.subscribeShell', [
+      {
+        'kind': 'snapshot',
+        'snapshot': {
+          'schemaVersion': 2,
+          'snapshotSequence': 8,
+          'projects': [
+            _project('project-1', 'Workspace'),
+            _project('alpha', 'Alpha'),
+            _project('archived', 'Archived', archived: true),
+          ],
+          'threads': [
+            _thread('older'),
+            _thread('pinned-older', pinned: true),
+            {..._thread('newer', recent: true), 'projectId': 'alpha'},
+            {
+              ..._thread('pinned-newer', pinned: true, recent: true),
+              'projectId': 'alpha',
+            },
+            {..._thread('no-project'), 'projectId': 'missing-project'},
+            {..._thread('archived-active-row'), 'archivedAt': timestamp},
+            {..._thread('archived-project-thread'), 'projectId': 'archived'},
+          ],
+          'archivedThreads': [
+            {..._thread('archived-thread'), 'archivedAt': timestamp},
+          ],
+        },
+      },
+    ]);
+    await pumpEventQueue(times: 1);
+
+    expect(c.projectById('alpha'), same(c.shellState.projects['alpha']));
+    expect(c.projectById('archived')?.archivedAt, DateTime.parse(timestamp));
+    expect(c.projectById('missing-project'), isNull);
+    final recent = c.recentThreads.map((thread) => thread.id).toList();
+    expect(recent.take(3), ['pinned-newer', 'pinned-older', 'newer']);
+    expect(recent.skip(3), unorderedEquals(['older', 'no-project']));
+  });
+
   _test('collects shell, thread and history updates, and dispatches commands',
       (h) async {
     final c = h.controller;
@@ -803,6 +890,80 @@ void main() {
     expect(socket.closeCalls, 0);
     expect(h.ssh.single.closeCalls, 0);
     expect(h.tunnelCloses, 0);
+  });
+
+  _test('clears the active thread, cancels its stream and invalidates old work',
+      (h) async {
+    final c = h.controller;
+    await h.connect();
+    await c.selectThread('thread-1');
+    final socket = h.sockets.single;
+    const subscription = 'orchestration.subscribeThread';
+    final request = socket.requestId(subscription);
+    socket.chunk(subscription, [_threadSnapshot('thread-1')]);
+    await pumpEventQueue(times: 1);
+
+    final page = Completer<Map<String, Object?>>();
+    h.historyPage = page.future;
+    final loading = c.loadOlderHistory();
+    expect(c.isLoadingOlderHistory, isTrue);
+    final selections = <String?>[];
+    void trackSelection() => selections.add(c.activeThreadId);
+    c.addListener(trackSelection);
+
+    c.clearActiveThread();
+    c.removeListener(trackSelection);
+    expect(selections, [null]);
+    expect(c.activeThreadId, isNull);
+    expect(c.activeThreadState, same(const T3ThreadStreamState()));
+    expect(c.isLoadingOlderHistory, isFalse);
+    expect(socket.sent,
+        contains(equals({'_tag': 'Interrupt', 'requestId': request})));
+
+    socket.chunk(subscription, [_turnUpdate]);
+    page.complete({
+      'snapshotSequence': 12,
+      'items': [_visible(_assistant('older', 1))],
+      'nextCursor': null,
+      'hasMoreHistory': false,
+    });
+    await loading;
+    await pumpEventQueue(times: 1);
+    expect(c.activeThreadState, same(const T3ThreadStreamState()));
+    expect(c.isConnected, isTrue);
+
+    final selecting = c.selectThread('thread-2');
+    expect(c.activeThreadId, 'thread-2');
+    c.clearActiveThread();
+    await selecting;
+    expect(c.activeThreadId, isNull);
+    expect(socket.requestId(subscription), request);
+  });
+
+  _test('clears the active thread while reconnecting or disconnected',
+      (h) async {
+    final c = h.controller;
+    await h.connect();
+    await c.selectThread('thread-1');
+    await h.sockets.single.drop();
+    await pumpEventQueue(times: 1);
+    expect(c.phase, T3ConnectionPhase.reconnecting);
+    expect(c.activeThreadId, 'thread-1');
+
+    c.clearActiveThread();
+    expect(c.phase, T3ConnectionPhase.reconnecting);
+    expect(c.activeThreadId, isNull);
+    expect(c.activeThreadState, same(const T3ThreadStreamState()));
+    await h.fireRetry();
+    expect(c.isConnected, isTrue);
+    expect(h.sockets.last.sent.map((frame) => frame['tag']),
+        isNot(contains('orchestration.subscribeThread')));
+
+    await c.disconnect();
+    c.clearActiveThread();
+    expect(c.phase, T3ConnectionPhase.disconnected);
+    expect(c.activeThreadId, isNull);
+    expect(c.activeThreadState, same(const T3ThreadStreamState()));
   });
 
   _test('retries with backoff and resumes streams without replaying a command',
@@ -1512,6 +1673,18 @@ final _shellSnapshot = <String, Object?>{
       _thread('pinned-thread', pinned: true),
     ],
     'archivedThreads': <Object?>[],
+  },
+};
+
+final _shellEnrichment = <String, Object?>{
+  'kind': 'snapshot',
+  'resolvedRepositoryIdentityRoots': ['/workspace/project-1'],
+  'snapshot': {
+    'schemaVersion': 2,
+    'snapshotSequence': 8,
+    'projects': [_project('project-1', 'Updated Workspace')],
+    'threads': [],
+    'archivedThreads': [],
   },
 };
 

@@ -46,7 +46,7 @@ class T3ThreadView extends StatefulWidget {
   State<T3ThreadView> createState() => _T3ThreadViewState();
 }
 
-enum _ThreadAction { openWebUi, forceStop }
+enum _ThreadAction { model, openWebUi, forceStop }
 
 class _T3ThreadViewState extends State<T3ThreadView> {
   final _draft = TextEditingController();
@@ -66,7 +66,8 @@ class _T3ThreadViewState extends State<T3ThreadView> {
       !_sending &&
       !_picking &&
       _attachments.every(
-          (item) => item.draft.status == T3DraftAttachmentStatus.ready) &&
+        (item) => item.draft.status == T3DraftAttachmentStatus.ready,
+      ) &&
       (text.trim().isNotEmpty || _attachments.isNotEmpty);
 
   @override
@@ -385,16 +386,14 @@ class _T3ThreadViewState extends State<T3ThreadView> {
     );
   }
 
-  Widget _composer(T3ThreadShell? thread, T3Run? activeRun) {
-    final connected = _controller.isConnected;
+  Widget _composer(T3ThreadShell? thread) {
     final attachments = [for (final pending in _attachments) pending.draft];
-    return Material(
-      color: Theme.of(context).colorScheme.surfaceContainerLow,
+    return SafeArea(
+      top: false,
       child: Padding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: 8,
+          mainAxisSize: MainAxisSize.min,
           children: [
             if (attachments.isNotEmpty)
               IgnorePointer(
@@ -405,56 +404,49 @@ class _T3ThreadViewState extends State<T3ThreadView> {
                   onRemove: _removeAttachment,
                 ),
               ),
-            TextField(
-              controller: _draft,
-              keyboardType: TextInputType.multiline,
-              minLines: 1,
-              maxLines: 6,
-              decoration: const InputDecoration(
-                labelText: 'Message',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            Align(
-              alignment: Alignment.centerRight,
-              child: Wrap(
-                spacing: 8,
-                children: [
-                  PopupMenuButton<bool>(
-                    tooltip: 'Attach',
-                    icon: const Icon(Icons.attach_file),
-                    enabled: connected && !_sending && !_picking,
-                    onSelected: _pickAttachment,
-                    itemBuilder: (_) => const [
-                      PopupMenuItem(value: true, child: Text('Attach image')),
-                      PopupMenuItem(value: false, child: Text('Attach file')),
-                    ],
-                  ),
-                  if (activeRun != null)
-                    OutlinedButton.icon(
-                      onPressed: connected
-                          ? () => _perform(
-                                'stop run',
-                                () => _controller.interruptActiveRun(
-                                  widget.threadId,
-                                ),
-                              )
-                          : null,
-                      icon: const Icon(Icons.stop),
-                      label: const Text('Stop'),
-                    ),
-                  ValueListenableBuilder(
-                    valueListenable: _draft,
-                    builder: (context, draft, _) => FilledButton.icon(
-                      onPressed: thread != null && _canSend(draft.text)
-                          ? () => _send(thread)
-                          : null,
-                      icon: const Icon(Icons.send_outlined),
-                      label: const Text('Send'),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                PopupMenuButton<bool>(
+                  tooltip: 'Attach',
+                  icon: const Icon(Icons.attach_file),
+                  enabled: _controller.isConnected && !_sending && !_picking,
+                  onSelected: _pickAttachment,
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(value: true, child: Text('Attach image')),
+                    PopupMenuItem(value: false, child: Text('Attach file')),
+                  ],
+                ),
+                Expanded(
+                  child: TextField(
+                    controller: _draft,
+                    keyboardType: TextInputType.multiline,
+                    minLines: 1,
+                    maxLines: 5,
+                    textInputAction: TextInputAction.newline,
+                    textCapitalization: TextCapitalization.sentences,
+                    decoration: const InputDecoration(
+                      hintText: 'Message T3',
+                      isDense: true,
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
                     ),
                   ),
-                ],
-              ),
+                ),
+                const SizedBox(width: 8),
+                ValueListenableBuilder(
+                  valueListenable: _draft,
+                  builder: (context, draft, _) => IconButton.filled(
+                    tooltip: 'Send message',
+                    onPressed: thread != null && _canSend(draft.text)
+                        ? () => _send(thread)
+                        : null,
+                    icon: const Icon(Icons.arrow_upward),
+                  ),
+                ),
+              ],
             ),
           ],
         ),
@@ -474,58 +466,22 @@ class _T3ThreadViewState extends State<T3ThreadView> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        AppBar(
-          primary: false,
-          automaticallyImplyLeading: false,
-          leading: widget.onBack == null
-              ? null
-              : BackButton(onPressed: widget.onBack),
-          title:
-              Text(thread?.title ?? 'Thread', overflow: TextOverflow.ellipsis),
-          actions: [
-            PopupMenuButton<_ThreadAction>(
-              tooltip: 'Thread actions',
-              enabled: connected,
-              onSelected: (action) => switch (action) {
-                _ThreadAction.openWebUi => widget.onOpenWebUi(),
-                _ThreadAction.forceStop => _perform(
-                    'force stop thread',
-                    () => _controller.forceStopThread(widget.threadId),
-                  ),
-              },
-              itemBuilder: (_) => const [
-                PopupMenuItem(
-                  value: _ThreadAction.openWebUi,
-                  child: Text('Open in T3 Web UI'),
-                ),
-                PopupMenuItem(
-                  value: _ThreadAction.forceStop,
-                  child: Text('Force stop'),
-                ),
-              ],
-            ),
-          ],
-        ),
-        if (thread != null)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            child: Wrap(
-              spacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                T3ProviderBadge(providerInstanceId: thread.providerInstanceId),
-                ActionChip(
-                  avatar: const Icon(Icons.tune, size: 16),
-                  label: Text(
-                    '${thread.modelSelection.model} · '
-                    '${thread.runtimeMode.wire} · ${thread.interactionMode.wire}',
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  onPressed: connected ? () => _changeModel(thread) : null,
-                ),
-              ],
-            ),
+        _ThreadHeader(
+          thread: thread,
+          connected: connected,
+          onBack: widget.onBack,
+          onChangeModel: thread == null ? null : () => _changeModel(thread),
+          hasActiveRun: run != null,
+          onInterrupt: () => _perform(
+            'stop run',
+            () => _controller.interruptActiveRun(threadId),
           ),
+          onOpenWebUi: widget.onOpenWebUi,
+          onForceStop: () => _perform(
+            'force stop thread',
+            () => _controller.forceStopThread(threadId),
+          ),
+        ),
         const Divider(height: 1),
         Expanded(child: _timeline(state)),
         T3QueuePanel(
@@ -551,8 +507,119 @@ class _T3ThreadViewState extends State<T3ThreadView> {
               _controller.cancelQueuedRun(threadId: threadId, runId: runId),
           onResumeQueue: () => _controller.resumeQueue(threadId),
         ),
-        _composer(thread, run),
+        _composer(thread),
       ],
+    );
+  }
+}
+
+class _ThreadHeader extends StatelessWidget {
+  const _ThreadHeader({
+    required this.thread,
+    required this.connected,
+    required this.onBack,
+    required this.onChangeModel,
+    required this.hasActiveRun,
+    required this.onInterrupt,
+    required this.onOpenWebUi,
+    required this.onForceStop,
+  });
+
+  final T3ThreadShell? thread;
+  final bool connected;
+  final VoidCallback? onBack;
+  final VoidCallback? onChangeModel;
+  final bool hasActiveRun;
+  final VoidCallback onInterrupt;
+  final VoidCallback onOpenWebUi;
+  final VoidCallback onForceStop;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final current = thread;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 10, 12),
+      child: Row(
+        children: [
+          if (onBack != null)
+            IconButton(
+              tooltip: 'Back to threads',
+              onPressed: onBack,
+              icon: const Icon(Icons.arrow_back),
+            ),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  current?.title ?? 'Thread',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleMedium,
+                ),
+                if (current != null)
+                  InkWell(
+                    onTap: connected ? onChangeModel : null,
+                    child: Row(
+                      children: [
+                        Flexible(
+                          child: T3ProviderBadge(
+                            providerInstanceId: current.providerInstanceId,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          flex: 2,
+                          child: Text(
+                            '${current.modelSelection.model} · '
+                            '${current.runtimeMode.wire} · ${current.interactionMode.wire}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        const Icon(Icons.tune, size: 14),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (hasActiveRun)
+            IconButton(
+              tooltip: 'Interrupt turn',
+              onPressed: connected ? onInterrupt : null,
+              icon: const Icon(Icons.stop_circle_outlined),
+            ),
+          PopupMenuButton<_ThreadAction>(
+            tooltip: 'Thread actions',
+            enabled: connected,
+            onSelected: (action) => switch (action) {
+              _ThreadAction.model => onChangeModel!(),
+              _ThreadAction.openWebUi => onOpenWebUi(),
+              _ThreadAction.forceStop => onForceStop(),
+            },
+            itemBuilder: (_) => [
+              if (current != null)
+                const PopupMenuItem(
+                  value: _ThreadAction.model,
+                  child: Text('Model & mode'),
+                ),
+              const PopupMenuItem(
+                value: _ThreadAction.openWebUi,
+                child: Text('Open in T3 Web UI'),
+              ),
+              const PopupMenuItem(
+                value: _ThreadAction.forceStop,
+                child: Text('Force stop'),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }

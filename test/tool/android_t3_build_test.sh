@@ -47,6 +47,12 @@ cat > "$template/app/src/main/AndroidManifest.xml" <<'MANIFEST'
 </manifest>
 MANIFEST
 
+for density in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+  mipmap_dir="$template/app/src/main/res/mipmap-$density"
+  mkdir -p "$mipmap_dir"
+  printf 'Flutter launcher icon fixture for %s\n' "$density" > "$mipmap_dir/ic_launcher.png"
+done
+
 prepare_t3() (
   cd "$fixture/project"
   PATH="$fixture/bin:$PATH" bash tool/prepare_android_t3.sh
@@ -63,6 +69,7 @@ grep -Fxq '        minSdk = 26' "$gradle_file"
 grep -Fq 'create("release")' "$gradle_file"
 grep -Fq 'signingConfig = if (keystorePropertiesFile.exists()) signingConfigs.getByName("release") else signingConfigs.getByName("debug")' "$gradle_file"
 grep -Fq 'android:label="Android SSH T3"' "$manifest"
+grep -Fq 'android:icon="@mipmap/ic_launcher"' "$manifest"
 grep -Fq 'android:allowBackup="false"' "$manifest"
 grep -Fq '<uses-permission android:name="android.permission.INTERNET" />' "$manifest"
 grep -Fq 'android:name=".MainActivity"' "$manifest"
@@ -71,6 +78,11 @@ for kotlin_source in "$repo_root"/tool/android/*.kt; do
   cmp "$kotlin_source" "$main_src/kotlin/io/github/wkj2333666/android_ssh_codex/${kotlin_source##*/}"
 done
 test ! -e "$main_src/kotlin/io/github/wkj2333666/android_ssh_t3"
+for icon_file in mipmap-anydpi-v26/ic_launcher.xml \
+    drawable/ic_launcher_{background,foreground,monochrome}.xml \
+    mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}/ic_launcher.png; do
+  cmp "$repo_root/tool/android/t3_icon/$icon_file" "$main_src/res/$icon_file"
+done
 
 cp -R "$android" "$fixture/first-pass"
 prepare_t3
@@ -93,6 +105,7 @@ expect_prepare_failure app/build.gradle.kts '/applicationId/d' 'Expected the T3 
 expect_prepare_failure app/build.gradle.kts 's/minSdk = flutter.minSdkVersion/minSdk = 24/' 'Expected minSdk = 26'
 expect_prepare_failure app/build.gradle.kts '/namespace/d' 'Expected the shared Kotlin namespace'
 expect_prepare_failure app/src/main/AndroidManifest.xml 's/android:label="android_ssh_codex"/android:label="unexpected"/' 'Expected the Android SSH T3 label'
+expect_prepare_failure app/src/main/AndroidManifest.xml 's|@mipmap/ic_launcher|@mipmap/unexpected|' 'Expected the launcher icon reference'
 expect_prepare_failure app/src/main/AndroidManifest.xml 's/<manifest xmlns/<manifest\n    xmlns/' 'Expected the INTERNET permission'
 expect_prepare_failure app/src/main/AndroidManifest.xml 's/<application$/<application android:name="Example"/; /android:name="${applicationName}"/d' 'Expected android:allowBackup="false"'
 expect_prepare_failure app/src/main/AndroidManifest.xml '/<\/application>/d' 'Expected the connection service declaration'
