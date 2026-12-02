@@ -247,6 +247,8 @@ Every command sent via `orchestration.dispatchCommand` carries a client-generate
    ```json
    {
      "type": "thread.create",
+     "createdBy": "user",
+     "creationSource": "mobile",
      "commandId": "<uuid>",
      "threadId": "<uuid>",
      "projectId": "<projectId>",
@@ -263,6 +265,8 @@ Every command sent via `orchestration.dispatchCommand` carries a client-generate
    ```json
    {
      "type": "message.dispatch",
+     "createdBy": "user",
+     "creationSource": "mobile",
      "commandId": "<uuid>",
      "threadId": "<threadId>",
      "messageId": "<uuid>",
