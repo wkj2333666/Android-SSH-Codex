@@ -297,8 +297,11 @@ also shows tasks outside projects. On the first connection after upgrading,
 manually saved Android projects are imported, matching an existing shared
 project by directory when unambiguous. Unassigned, non-archived tasks in that
 exact directory are attached; tasks already assigned elsewhere are preserved.
-Automatically discovered directory groups are not bulk-imported: those tasks
-remain available in **Tasks** and **Unassigned** until you add their project.
+The **Projects** picker also shows read-only directory groups for unassigned
+tasks, even when the server supports shared projects. Android shows the
+first page immediately and checks later task pages in the background. It
+does not register these directories or change task membership. Anonymous
+session directories are not shown as projects.
 
 Deleting a shared project removes the project for all connected clients, but
 keeps its files and tasks. Older servers without project APIs can still show

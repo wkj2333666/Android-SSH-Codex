@@ -8,6 +8,7 @@ final class RemoteProject {
     required this.cwd,
     this.remoteId,
     this.additionalRoots = const [],
+    this.isDirectoryGroup = false,
   });
 
   factory RemoteProject.fromJson(Map<String, dynamic> json) => RemoteProject(
@@ -18,6 +19,7 @@ final class RemoteProject {
         remoteId: json['remoteId'] as String?,
         additionalRoots: (json['additionalRoots'] as List<dynamic>? ?? const [])
             .cast<String>(),
+        isDirectoryGroup: json['isDirectoryGroup'] == true,
       );
 
   final String id;
@@ -26,6 +28,7 @@ final class RemoteProject {
   final String cwd;
   final String? remoteId;
   final List<String> additionalRoots;
+  final bool isDirectoryGroup;
 
   Iterable<String> get roots => [cwd, ...additionalRoots];
 
@@ -48,6 +51,7 @@ final class RemoteProject {
         cwd: cwd ?? this.cwd,
         remoteId: remoteId ?? this.remoteId,
         additionalRoots: additionalRoots ?? this.additionalRoots,
+        isDirectoryGroup: isDirectoryGroup,
       );
 
   Map<String, dynamic> toJson() => {
@@ -57,6 +61,7 @@ final class RemoteProject {
         'cwd': cwd,
         if (remoteId != null) 'remoteId': remoteId,
         if (additionalRoots.isNotEmpty) 'additionalRoots': additionalRoots,
+        if (isDirectoryGroup) 'isDirectoryGroup': true,
       };
 
   @override
@@ -67,11 +72,12 @@ final class RemoteProject {
       other.name == name &&
       other.cwd == cwd &&
       other.remoteId == remoteId &&
+      other.isDirectoryGroup == isDirectoryGroup &&
       _sameRoots(other.additionalRoots, additionalRoots);
 
   @override
-  int get hashCode => Object.hash(
-      id, hostId, name, cwd, remoteId, Object.hashAll(additionalRoots));
+  int get hashCode => Object.hash(id, hostId, name, cwd, remoteId,
+      isDirectoryGroup, Object.hashAll(additionalRoots));
 }
 
 bool _sameRoots(List<String> a, List<String> b) =>
@@ -93,34 +99,43 @@ List<RemoteProject> mergeRemoteProjects({
       normalizedActivity[cwd] = entry.value;
     }
   }
-  final projectsByCwd = <String, RemoteProject>{};
+  final registered = <String, RemoteProject>{};
+  final local = <String, RemoteProject>{};
   for (final project in existing) {
-    if (project.hostId != hostId) continue;
+    if (project.hostId != hostId || project.isDirectoryGroup) continue;
     final cwd = normalizeRemoteCwd(project.cwd);
-    if (cwd.isEmpty && project.remoteId == null) continue;
-    projectsByCwd.putIfAbsent(
-      project.remoteId == null ? cwd : 'remote:${project.remoteId}',
-      () => project.copyWith(cwd: cwd),
-    );
-  }
-  for (final rawCwd in discoveredCwds) {
-    final cwd = normalizeRemoteCwd(rawCwd);
-    if (cwd.isEmpty ||
-        isAnonymousWorkspacePath(cwd) ||
-        projectsByCwd.values.any((project) => project.containsCwd(cwd))) {
-      continue;
+    if (project.remoteId case final remoteId?) {
+      registered.putIfAbsent(remoteId, () => project.copyWith(cwd: cwd));
+    } else if (cwd.isNotEmpty) {
+      local.putIfAbsent(cwd, () => project.copyWith(cwd: cwd));
     }
-    projectsByCwd[cwd] = RemoteProject(
-      id: _automaticProjectId(hostId, cwd),
+  }
+  final savedProjects = [...registered.values, ...local.values];
+  final projectIds = savedProjects.map((project) => project.id).toSet();
+  final coveredRoots = savedProjects
+      .expand((project) => project.roots)
+      .map(normalizeRemoteCwd)
+      .toSet();
+  for (final rawCwd in discoveredCwds) {
+    final cwd = unassignedProjectCwd(rawCwd, null);
+    if (cwd == null || !coveredRoots.add(cwd)) continue;
+    var id = _automaticProjectId(hostId, cwd);
+    // A legacy saved project may have kept its discovery ID after a root edit.
+    while (!projectIds.add(id)) {
+      id = 'directory:$id';
+    }
+    local[cwd] = RemoteProject(
+      id: id,
       hostId: hostId,
       name: _automaticProjectName(cwd),
       cwd: cwd,
+      isDirectoryGroup: true,
     );
   }
-  final projects = projectsByCwd.values.toList(growable: false)
+  final projects = local.values.toList(growable: false)
     ..sort((first, second) {
-      final firstActivity = normalizedActivity[normalizeRemoteCwd(first.cwd)];
-      final secondActivity = normalizedActivity[normalizeRemoteCwd(second.cwd)];
+      final firstActivity = normalizedActivity[first.cwd];
+      final secondActivity = normalizedActivity[second.cwd];
       if (firstActivity != null || secondActivity != null) {
         if (firstActivity == null) return 1;
         if (secondActivity == null) return -1;
@@ -132,7 +147,13 @@ List<RemoteProject> mergeRemoteProjects({
           );
       return byName == 0 ? first.cwd.compareTo(second.cwd) : byName;
     });
-  return List.unmodifiable(projects);
+  return List.unmodifiable([...registered.values, ...projects]);
+}
+
+String? unassignedProjectCwd(String path, String? projectId) {
+  if (projectId != null) return null;
+  final cwd = normalizeRemoteCwd(path);
+  return cwd.isEmpty || isAnonymousWorkspacePath(cwd) ? null : cwd;
 }
 
 String normalizeRemoteCwd(String cwd) {

@@ -150,6 +150,19 @@ void main() {
     expect(server.threads.single['projectId'], 'shared');
   });
 
+  test('discovered directories are ineligible for legacy migration', () async {
+    final group = mergeRemoteProjects(
+      hostId: 'pi',
+      existing: const [],
+      discoveredCwds: const ['/srv/app'],
+    ).single;
+    await store.writeProject(RemoteProject.fromJson(group.toJson()));
+    server.threads.add({'id': 'old', 'cwd': '/srv/app'});
+
+    expect(await sync.synchronize(), isEmpty);
+    expect(server.requests.map((r) => r['method']), ['project/list']);
+  });
+
   test('session change aborts before writes to another connection', () async {
     await store.writeProject(legacy);
     final stale =

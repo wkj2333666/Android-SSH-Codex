@@ -86,6 +86,27 @@ void main() {
     expect(projects.map((project) => project.cwd), ['/srv/mobile']);
   });
 
+  test('a legacy project can keep its original discovery ID after a root edit',
+      () {
+    const legacyId = 'cwd:pi:%2Fsrv%2Fold';
+    final projects = mergeRemoteProjects(
+      hostId: 'pi',
+      existing: const [
+        RemoteProject(
+          id: legacyId,
+          hostId: 'pi',
+          name: 'Moved',
+          cwd: '/srv/moved',
+        ),
+      ],
+      discoveredCwds: const ['/srv/old'],
+    );
+    final group = projects.singleWhere((project) => project.isDirectoryGroup);
+    expect(group.cwd, '/srv/old');
+    expect(projects.map((project) => project.id).toSet(), {legacyId, group.id});
+    expect(group.id, isNot(legacyId));
+  });
+
   test('projects follow latest task activity instead of alphabetic order', () {
     final projects = mergeRemoteProjects(
       hostId: 'pi',

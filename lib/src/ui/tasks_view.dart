@@ -220,6 +220,7 @@ class _TaskList extends StatelessWidget {
     BuildContext context, [
     RemoteProject? project,
   ]) async {
+    if (project?.isDirectoryGroup == true) return;
     final name = TextEditingController(text: project?.name);
     final cwd = TextEditingController(text: project?.cwd);
     final accepted = await showDialog<bool>(
@@ -285,7 +286,7 @@ class _TaskList extends StatelessWidget {
 
   Future<void> _deleteProject(BuildContext context) async {
     final project = controller.selectedProject;
-    if (project == null) return;
+    if (project == null || project.isDirectoryGroup) return;
     final accepted = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -478,8 +479,10 @@ class _TaskListPaneState extends State<TaskListPane> {
                 ),
               )
             else if (projectTasks.isEmpty)
-              const WorkspaceEmptySection(
-                message: 'No tasks in this project',
+              WorkspaceEmptySection(
+                message: model.hasMoreProjectTasks
+                    ? 'No tasks loaded'
+                    : 'No tasks in this project',
               )
             else
               for (final task in projectTasks)
@@ -488,8 +491,8 @@ class _TaskListPaneState extends State<TaskListPane> {
                   selected: model.selectedTaskId == task.id,
                   onTap: () => widget.onTaskSelected?.call(task.id),
                 ),
-            if (projectTasks.isNotEmpty &&
-                (model.hasMoreProjectTasks || model.loadingProjectPage))
+            if (model.hasMoreProjectTasks ||
+                (projectTasks.isNotEmpty && model.loadingProjectPage))
               _LoadMoreButton(
                 key: const Key('load-more-project'),
                 loading: model.loadingProjectPage,
@@ -573,7 +576,7 @@ class _TaskListPaneState extends State<TaskListPane> {
         onChanged: widget.onProjectSelected,
       ),
       projectActions: [
-        if (widget.onEditProject != null)
+        if (widget.onEditProject != null && project?.isDirectoryGroup != true)
           IconButton(
             tooltip: 'Edit project',
             onPressed: model.connected && project != null
@@ -581,7 +584,7 @@ class _TaskListPaneState extends State<TaskListPane> {
                 : null,
             icon: const Icon(Icons.edit_outlined),
           ),
-        if (widget.onDeleteProject != null)
+        if (widget.onDeleteProject != null && project?.isDirectoryGroup != true)
           IconButton(
             tooltip: 'Delete project',
             onPressed: model.connected && project != null

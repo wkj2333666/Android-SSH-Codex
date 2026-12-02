@@ -867,7 +867,6 @@ final class T3AppController extends ChangeNotifier {
             for (final attachment in attachments)
               attachment.toChatAttachmentJson(),
           ],
-          createdAt: _clock(),
         ),
       );
 

@@ -1,0 +1,287 @@
+{
+  "request": {
+    "type": "message.dispatch",
+    "commandId": "test-3",
+    "threadId": "thread-1",
+    "messageId": "test-4",
+    "text": "Isolated send regression probe",
+    "attachments": [],
+    "modelSelection": {
+      "instanceId": "codex",
+      "model": "gpt-6.2-sol",
+      "options": [
+        {
+          "id": "reasoningEffort",
+          "value": "high"
+        }
+      ]
+    },
+    "createdBy": "user",
+    "creationSource": "mobile",
+    "dispatchMode": {
+      "type": "start_immediately"
+    },
+    "deliveryIntent": "auto"
+  },
+  "rejectedExit": {
+    "_tag": "Failure",
+    "cause": [
+      {
+        "_tag": "Die",
+        "defect": "Missing key\n  at [\"dispatchMode\"]"
+      }
+    ]
+  },
+  "acceptedExit": {
+    "_tag": "Success",
+    "value": {
+      "sequence": 12
+    }
+  },
+  "initialSnapshot": {
+    "kind": "snapshot",
+    "snapshotSequence": 4,
+    "projection": {
+      "thread": {
+        "createdBy": "user",
+        "creationSource": "mobile",
+        "id": "thread-1",
+        "projectId": "project-1",
+        "title": "Isolated send regression",
+        "providerInstanceId": "codex",
+        "modelSelection": {
+          "instanceId": "codex",
+          "model": "gpt-6.2-sol",
+          "options": [
+            {
+              "id": "reasoningEffort",
+              "value": "high"
+            }
+          ]
+        },
+        "runtimeMode": "approval-required",
+        "interactionMode": "default",
+        "branch": null,
+        "worktreePath": null,
+        "pullRequests": [],
+        "activeProviderThreadId": null,
+        "lineage": {
+          "parentThreadId": null,
+          "relationshipToParent": null,
+          "rootThreadId": "thread-1"
+        },
+        "forkedFrom": null,
+        "createdAt": "2026-12-02T17:26:23.012Z",
+        "updatedAt": "2026-12-02T17:26:23.012Z",
+        "archivedAt": null,
+        "settledOverride": null,
+        "settledAt": null,
+        "snoozedUntil": null,
+        "snoozedAt": null,
+        "lastVisitedAt": null,
+        "deletedAt": null
+      },
+      "runs": [],
+      "attempts": [],
+      "nodes": [],
+      "subagents": [],
+      "providerSessions": [],
+      "providerThreads": [],
+      "providerTurns": [],
+      "runtimeRequests": [],
+      "messages": [],
+      "plans": [],
+      "turnItems": [],
+      "checkpointScopes": [],
+      "checkpoints": [],
+      "contextHandoffs": [],
+      "contextTransfers": [],
+      "visibleTurnItems": [],
+      "updatedAt": "2026-12-02T17:26:23.012Z"
+    },
+    "historyCursor": null,
+    "hasMoreHistory": false,
+    "latestLocalTurnOrdinal": null
+  },
+  "liveEvents": [
+    {
+      "kind": "event",
+      "sequence": 7,
+      "event": {
+        "id": "event:thread:thread-1:command:test-3:287f9ecc-83e2-42b6-bbc6-6588ca94616d",
+        "threadId": "thread-1",
+        "runId": "run:thread:thread-1:ordinal:1",
+        "nodeId": "node:run:run%3Athread%3Athread-1%3Aordinal%3A1:root",
+        "providerInstanceId": "codex",
+        "occurredAt": "2026-12-02T17:26:23.216Z",
+        "type": "run.created",
+        "payload": {
+          "id": "run:thread:thread-1:ordinal:1",
+          "threadId": "thread-1",
+          "ordinal": 1,
+          "providerInstanceId": "codex",
+          "modelSelection": {
+            "instanceId": "codex",
+            "model": "gpt-6.2-sol",
+            "options": [
+              {
+                "id": "reasoningEffort",
+                "value": "high"
+              }
+            ]
+          },
+          "providerThreadId": "provider-thread:provider:codex:native-thread:pending%3Arun%3Athread%3Athread-1%3Aordinal%3A1",
+          "userMessageId": "test-4",
+          "rootNodeId": "node:run:run%3Athread%3Athread-1%3Aordinal%3A1:root",
+          "activeAttemptId": "run-attempt:run:run%3Athread%3Athread-1%3Aordinal%3A1:attempt:1",
+          "status": "starting",
+          "queuePosition": null,
+          "requestedAt": "2026-12-02T17:26:23.216Z",
+          "startedAt": null,
+          "completedAt": null,
+          "checkpointId": null,
+          "contextHandoffId": null
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 11,
+      "event": {
+        "id": "event:thread:thread-1:command:test-3:0dc21eba-3d75-4a2d-ba7b-d9cf51c85796",
+        "threadId": "thread-1",
+        "runId": "run:thread:thread-1:ordinal:1",
+        "nodeId": "node:run:run%3Athread%3Athread-1%3Aordinal%3A1:root",
+        "providerInstanceId": "codex",
+        "occurredAt": "2026-12-02T17:26:23.216Z",
+        "type": "message.updated",
+        "payload": {
+          "createdBy": "user",
+          "creationSource": "mobile",
+          "id": "test-4",
+          "threadId": "thread-1",
+          "runId": "run:thread:thread-1:ordinal:1",
+          "nodeId": "node:run:run%3Athread%3Athread-1%3Aordinal%3A1:root",
+          "role": "user",
+          "text": "Isolated send regression probe",
+          "attachments": [],
+          "streaming": false,
+          "createdAt": "2026-12-02T17:26:23.216Z",
+          "updatedAt": "2026-12-02T17:26:23.216Z"
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 12,
+      "event": {
+        "id": "event:thread:thread-1:command:test-3:add36caf-0530-4624-9680-cd8c8a74ba9e",
+        "threadId": "thread-1",
+        "runId": "run:thread:thread-1:ordinal:1",
+        "nodeId": "node:run:run%3Athread%3Athread-1%3Aordinal%3A1:root",
+        "providerInstanceId": "codex",
+        "occurredAt": "2026-12-02T17:26:23.216Z",
+        "type": "turn-item.updated",
+        "payload": {
+          "id": "turn-item:message:test-4",
+          "threadId": "thread-1",
+          "runId": "run:thread:thread-1:ordinal:1",
+          "nodeId": "node:run:run%3Athread%3Athread-1%3Aordinal%3A1:root",
+          "providerThreadId": "provider-thread:provider:codex:native-thread:pending%3Arun%3Athread%3Athread-1%3Aordinal%3A1",
+          "providerTurnId": null,
+          "nativeItemRef": null,
+          "parentItemId": null,
+          "ordinal": 1000001,
+          "status": "completed",
+          "title": null,
+          "startedAt": "2026-12-02T17:26:23.216Z",
+          "completedAt": "2026-12-02T17:26:23.216Z",
+          "updatedAt": "2026-12-02T17:26:23.216Z",
+          "createdBy": "user",
+          "creationSource": "mobile",
+          "type": "user_message",
+          "messageId": "test-4",
+          "inputIntent": "turn_start",
+          "text": "Isolated send regression probe",
+          "attachments": []
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 13,
+      "event": {
+        "id": "event:thread:thread-1:e6921493-7c5f-4417-bd32-3056bedf1ba5",
+        "threadId": "thread-1",
+        "runId": "run:thread:thread-1:ordinal:1",
+        "nodeId": "node:run:run%3Athread%3Athread-1%3Aordinal%3A1:root",
+        "providerInstanceId": "codex",
+        "occurredAt": "2026-12-02T17:26:24.976Z",
+        "type": "turn-item.updated",
+        "payload": {
+          "id": "turn-item:run:run%3Athread%3Athread-1%3Aordinal%3A1:signal:provider-session-open-failure",
+          "threadId": "thread-1",
+          "runId": "run:thread:thread-1:ordinal:1",
+          "nodeId": "node:run:run%3Athread%3Athread-1%3Aordinal%3A1:root",
+          "providerThreadId": "provider-thread:provider:codex:native-thread:pending%3Arun%3Athread%3Athread-1%3Aordinal%3A1",
+          "providerTurnId": null,
+          "nativeItemRef": null,
+          "parentItemId": null,
+          "ordinal": 1000002,
+          "status": "failed",
+          "title": "Provider session failed to open",
+          "startedAt": "2026-12-02T17:26:24.976Z",
+          "completedAt": "2026-12-02T17:26:24.976Z",
+          "updatedAt": "2026-12-02T17:26:24.976Z",
+          "type": "error",
+          "failure": {
+            "class": "provider_error",
+            "message": "Failed to open codex provider session provider-session:provider-instance:codex:shared.",
+            "code": null,
+            "retryable": null
+          }
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 14,
+      "event": {
+        "id": "event:thread:thread-1:c6ac573a-9e84-43d4-a212-4e93a1892256",
+        "threadId": "thread-1",
+        "runId": "run:thread:thread-1:ordinal:1",
+        "nodeId": "node:run:run%3Athread%3Athread-1%3Aordinal%3A1:root",
+        "providerInstanceId": "codex",
+        "occurredAt": "2026-12-02T17:26:24.976Z",
+        "type": "run.updated",
+        "payload": {
+          "id": "run:thread:thread-1:ordinal:1",
+          "threadId": "thread-1",
+          "ordinal": 1,
+          "providerInstanceId": "codex",
+          "modelSelection": {
+            "instanceId": "codex",
+            "model": "gpt-6.2-sol",
+            "options": [
+              {
+                "id": "reasoningEffort",
+                "value": "high"
+              }
+            ]
+          },
+          "providerThreadId": "provider-thread:provider:codex:native-thread:pending%3Arun%3Athread%3Athread-1%3Aordinal%3A1",
+          "userMessageId": "test-4",
+          "rootNodeId": "node:run:run%3Athread%3Athread-1%3Aordinal%3A1:root",
+          "activeAttemptId": "run-attempt:run:run%3Athread%3Athread-1%3Aordinal%3A1:attempt:1",
+          "status": "failed",
+          "queuePosition": null,
+          "requestedAt": "2026-12-02T17:26:23.216Z",
+          "startedAt": null,
+          "completedAt": "2026-12-02T17:26:24.976Z",
+          "checkpointId": null,
+          "contextHandoffId": null
+        }
+      }
+    }
+  ]
+}

@@ -17,7 +17,9 @@ final class SharedProjectSync {
     checkSession();
     final cached = await store.readProjects(hostId);
     checkSession();
-    for (final local in cached.where((project) => project.remoteId == null)) {
+    for (final local in cached.where(
+      (project) => project.remoteId == null && !project.isDirectoryGroup,
+    )) {
       final matches = remote.where((p) => p.containsCwd(local.cwd)).toList();
       // Do not guess between two shared projects that use the same directory.
       final project =
