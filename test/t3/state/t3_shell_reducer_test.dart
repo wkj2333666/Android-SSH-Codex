@@ -127,6 +127,28 @@ void main() {
     expect(replacement.isSynchronized, isFalse);
   });
 
+  test(
+    'reconnect snapshots replace shell state at equal or lower sequences',
+    () {
+      final snapshot = T3ShellReducer.apply(T3ShellState(), _snapshot(10));
+      final synchronized = T3ShellReducer.apply(snapshot, {
+        'kind': 'synchronized',
+      });
+
+      for (final sequence in [10, 9]) {
+        final replacement = T3ShellReducer.apply(
+          synchronized,
+          _snapshot(sequence, populated: false),
+        );
+        expect(replacement.snapshotSequence, sequence);
+        expect(replacement.projects, isEmpty);
+        expect(replacement.threads, isEmpty);
+        expect(replacement.archivedThreads, isEmpty);
+        expect(replacement.isSynchronized, isFalse);
+      }
+    },
+  );
+
   test('shell events update their collections with idempotent replay', () {
     final snapshot = T3ShellReducer.apply(T3ShellState(), _snapshot(10));
     final projectUpdate = {
@@ -139,10 +161,6 @@ void main() {
     expect(projectUpdated.threads, same(snapshot.threads));
     expect(T3ShellReducer.apply(projectUpdated, projectUpdate),
         same(projectUpdated));
-    expect(
-      T3ShellReducer.apply(projectUpdated, _snapshot(9)),
-      same(projectUpdated),
-    );
     expect(
       T3ShellReducer.apply(projectUpdated, {
         'kind': 'project.removed',

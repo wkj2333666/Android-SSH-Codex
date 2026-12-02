@@ -17,6 +17,8 @@ abstract final class T3Commands {
   }) =>
       {
         ..._command('thread.create', commandId, threadId),
+        'createdBy': 'user',
+        'creationSource': 'mobile',
         'projectId': _nonEmpty(projectId, 'projectId'),
         'title': _nonEmpty(title, 'title'),
         'modelSelection': modelSelection.toJson(),
@@ -38,6 +40,8 @@ abstract final class T3Commands {
   }) =>
       {
         ..._command('message.dispatch', commandId, threadId),
+        'createdBy': 'user',
+        'creationSource': 'mobile',
         'messageId': _nonEmpty(messageId, 'messageId'),
         'text': text,
         'attachments': attachments,

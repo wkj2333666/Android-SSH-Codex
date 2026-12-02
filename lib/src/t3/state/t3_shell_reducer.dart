@@ -56,7 +56,6 @@ abstract final class T3ShellReducer {
     if (kind == 'snapshot') {
       final snapshot = wire.object('snapshot');
       final sequence = snapshot.integer('snapshotSequence');
-      if (sequence <= state.snapshotSequence) return state;
       snapshot.integer('schemaVersion', minimum: 1);
       return T3ShellState(
         snapshotSequence: sequence,

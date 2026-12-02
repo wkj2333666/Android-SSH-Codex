@@ -259,6 +259,45 @@ void main() {
     expect(unknown.title, 'A future item');
   });
 
+  test('unsupported turn items use the public fallback subtype', () {
+    String? fallbackType(T3TurnItem item) => switch (item) {
+          T3UnknownTurnItem(:final rawType) => rawType,
+          T3UserMessageItem() ||
+          T3AssistantMessageItem() ||
+          T3ReasoningItem() ||
+          T3ProposedPlanItem() ||
+          T3TodoListItem() ||
+          T3CommandExecutionItem() ||
+          T3FileChangeItem() ||
+          T3FileSearchItem() ||
+          T3WebSearchItem() ||
+          T3ApprovalRequestItem() ||
+          T3UserInputRequestItem() ||
+          T3SubagentItem() ||
+          T3ErrorItem() ||
+          T3SystemNoticeItem() ||
+          T3RunInterruptItem() =>
+            null,
+        };
+
+    for (final type in [
+      'notification',
+      'checkpoint',
+      'compaction',
+      'handoff',
+      'fork',
+      'thread_created',
+      'secret_request',
+      'link_request',
+      'feedback_request',
+      'dynamic_tool',
+    ]) {
+      final item = T3TurnItem.fromJson({...turnItem(type), 'title': type});
+      expect(fallbackType(item), type);
+      expect(item.title, type);
+    }
+  });
+
   test('command builders encode the frozen payloads', () {
     final selection = T3ModelSelection.fromJson(modelSelection);
     final createdAt = DateTime.parse('2026-12-02T15:45:00+08:00');
@@ -281,6 +320,8 @@ void main() {
       ),
       {
         ...envelope('thread.create', 'create'),
+        'createdBy': 'user',
+        'creationSource': 'mobile',
         'projectId': 'project-1',
         'title': 'New thread',
         'modelSelection': modelSelection,
@@ -302,6 +343,8 @@ void main() {
       ),
       {
         ...envelope('message.dispatch', 'send'),
+        'createdBy': 'user',
+        'creationSource': 'mobile',
         'messageId': 'message-1',
         'text': 'Hello',
         'attachments': [],

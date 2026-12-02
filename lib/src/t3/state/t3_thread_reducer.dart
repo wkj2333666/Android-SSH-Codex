@@ -27,7 +27,6 @@ abstract final class T3ThreadReducer {
     }
     if (kind == 'snapshot') {
       final sequence = wire.integer('snapshotSequence');
-      if (sequence <= state.sequence) return state;
       return T3ThreadStreamState(
         projection: T3ThreadProjection.fromJson(wire.object('projection').json),
         sequence: sequence,

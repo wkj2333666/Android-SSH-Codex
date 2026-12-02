@@ -169,8 +169,6 @@ void main() {
             .streaming,
         isTrue);
     expect(T3ThreadReducer.apply(streamed, streaming), same(streamed));
-    expect(T3ThreadReducer.apply(streamed, _snapshot(sequence: 6)),
-        same(streamed));
     expect(
       T3ThreadReducer.apply(streamed,
           _event(6, 'turn-item.updated', _assistant('old', 6, 'Old'))),
@@ -200,6 +198,36 @@ void main() {
         'Hel');
     expect(() => projection.visibleTurnItems.clear(), throwsUnsupportedError);
   });
+
+  test(
+    'reconnect snapshots replace thread state at equal or lower sequences',
+    () {
+      final snapshot = T3ThreadReducer.apply(
+        const T3ThreadStreamState(),
+        _snapshot(items: [_assistant('old', 1, 'Before reconnect')]),
+      );
+      final synchronized = T3ThreadReducer.apply(snapshot, {
+        'kind': 'synchronized',
+      });
+
+      for (final sequence in [5, 4]) {
+        final replacement = T3ThreadReducer.apply(synchronized, {
+          ..._snapshot(
+            sequence: sequence,
+            items: [_assistant('new', 1, 'After reconnect')],
+          ),
+          'hasMoreHistory': false,
+          'historyCursor': null,
+        });
+        expect(replacement.sequence, sequence);
+        expect(replacement.projection!.turnItems.single.id, 'new');
+        expect(replacement.projection!.visibleTurnItems.single.id, 'new');
+        expect(replacement.hasMoreHistory, isFalse);
+        expect(replacement.historyCursor, isNull);
+        expect(replacement.isSynchronized, isFalse);
+      }
+    },
+  );
 
   test('run and request updates leave the timeline alone', () {
     final snapshot =
@@ -308,6 +336,16 @@ void main() {
     });
     expect(unknown.sequence, 6);
     expect(unknown.projection, same(snapshot.projection));
+    for (final sequence in [6, 5]) {
+      expect(
+        T3ThreadReducer.apply(unknown, {
+          'kind': 'unknown-event',
+          'sequence': sequence,
+          'eventType': 'future.updated',
+        }),
+        same(unknown),
+      );
+    }
     final rawUnknown =
         T3ThreadReducer.apply(unknown, _event(7, 'future.updated', {}));
     expect(rawUnknown.sequence, 7);

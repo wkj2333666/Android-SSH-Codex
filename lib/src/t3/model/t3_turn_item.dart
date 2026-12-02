@@ -43,17 +43,6 @@ sealed class T3TurnItem {
       'run_interrupt_request' ||
       'run_interrupt_result' =>
         T3RunInterruptItem._(wire),
-      'notification' ||
-      'checkpoint' ||
-      'compaction' ||
-      'handoff' ||
-      'fork' ||
-      'thread_created' ||
-      'secret_request' ||
-      'link_request' ||
-      'feedback_request' ||
-      'dynamic_tool' =>
-        _T3OtherTurnItem(wire),
       _ => T3UnknownTurnItem._(wire),
     };
   }
@@ -336,11 +325,7 @@ final class T3RunInterruptItem extends T3TurnItem {
   final DateTime? unresponsiveAt;
 }
 
-/// Known v0.1.13 items that have no dedicated W3 presentation model.
-final class _T3OtherTurnItem extends T3TurnItem {
-  _T3OtherTurnItem(super.wire) : super._();
-}
-
+/// A turn item type without a dedicated model.
 final class T3UnknownTurnItem extends T3TurnItem {
   T3UnknownTurnItem._(super.wire) : super._();
 
