@@ -1,6 +1,11 @@
 import 'package:flutter/material.dart';
 
 import '../../diagnostics.dart';
+import '../../ui/widgets/connection_badge.dart';
+import '../../ui/widgets/model_settings_button.dart';
+import '../../ui/widgets/new_session_dialog.dart';
+import '../../ui/widgets/workspace_navigation.dart';
+import '../../ui/widgets/workspace_pane.dart';
 import '../controller/t3_app_controller.dart';
 import '../model/t3_server_config.dart';
 import '../model/t3_shell_models.dart';
@@ -156,7 +161,7 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
 
   @override
   Widget build(BuildContext context) {
-    final wide = MediaQuery.sizeOf(context).width >= 800;
+    final wide = isWideWorkspace(context);
     final threadId = _controller.activeThreadId;
     final thread = _controller.activeThreadState.projection?.thread ??
         _controller.shellState.threads[threadId];
@@ -196,7 +201,9 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
               ),
             )
           else if (wide)
-            const Expanded(child: Center(child: Text('Select a thread'))),
+            const Expanded(
+              child: WorkspaceNoConversationSelected(label: 'Select a thread'),
+            ),
         ],
       ),
     );
@@ -242,8 +249,12 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
   Widget _workspacePane() {
     final config = _controller.serverConfig;
     final project = widget.selectedProject;
-    final providers = [
+    final providersById = {
       for (final provider in config?.providers ?? const <T3Provider>[])
+        provider.instanceId: provider,
+    };
+    final providers = [
+      for (final provider in providersById.values)
         if (provider.enabled &&
             provider.installed &&
             provider.models.isNotEmpty)
@@ -260,12 +271,14 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
     final matches = query.isEmpty
         ? threads
         : threads.where((thread) {
-            final provider = config?.providers
-                .where((p) => p.instanceId == thread.providerInstanceId)
+            final provider = providersById[thread.providerInstanceId];
+            final model = provider?.models
+                .where((model) => model.slug == thread.modelSelection.model)
                 .firstOrNull;
             return [
               thread.title,
               thread.modelSelection.model,
+              model?.name,
               thread.providerInstanceId,
               provider?.displayName,
               provider?.driver,
@@ -276,102 +289,51 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
                 );
           }).toList();
 
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 14, 8, 10),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Workspace',
-                      style: Theme.of(context).textTheme.titleLarge,
-                    ),
-                    const SizedBox(height: 3),
-                    _connectionStatus(config),
-                  ],
-                ),
-              ),
-              IconButton(
-                tooltip: 'Open T3 Web UI',
-                icon: const Icon(Icons.open_in_new),
-                onPressed: connected ? () => widget.onOpenWebUi(null) : null,
-              ),
-              IconButton.filled(
-                tooltip: 'New thread',
-                icon: const Icon(Icons.add),
-                onPressed: connected &&
-                        !_creating &&
-                        project != null &&
-                        providers.isNotEmpty
-                    ? () => _createThread(project, providers)
-                    : null,
-              ),
-            ],
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-          child: SizedBox(
-            width: double.infinity,
-            child: SegmentedButton<_T3ListMode>(
-              segments: const [
-                ButtonSegment(
-                  value: _T3ListMode.projects,
-                  icon: Icon(Icons.folder_outlined),
-                  label: Text('Projects'),
-                ),
-                ButtonSegment(
-                  value: _T3ListMode.threads,
-                  icon: Icon(Icons.history),
-                  label: Text('Threads'),
-                ),
-              ],
-              selected: {_mode},
-              onSelectionChanged: (selection) =>
-                  setState(() => _mode = selection.single),
-            ),
-          ),
-        ),
-        if (!showRecent)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-            child: _ProjectPicker(
-              projects: widget.projects,
-              project: project,
-              onChanged: _creating ? null : widget.onSelectedProjectChanged,
-            ),
-          ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-          child: TextField(
-            controller: _search,
-            onChanged: (_) => setState(() {}),
-            decoration: const InputDecoration(
-              hintText: 'Search threads',
-              prefixIcon: Icon(Icons.search),
-            ),
-          ),
-        ),
-        const Divider(height: 1),
-        ..._notices(),
-        Expanded(
-          child: !connected &&
-                  _controller.phase != T3ConnectionPhase.reconnecting &&
-                  widget.projects.isEmpty &&
-                  _controller.shellState.threads.isEmpty
-              ? const Center(
-                  child: Padding(
-                    padding: EdgeInsets.all(24),
-                    child: Text('Connect an SSH host to load T3 threads.'),
-                  ),
-                )
-              : _threadList(showRecent, project, matches, query.isNotEmpty),
+    return WorkspacePane(
+      connectionStatus: _connectionStatus(config),
+      newConversationLabel: 'New thread',
+      onNewConversation:
+          connected && !_creating && project != null && providers.isNotEmpty
+              ? () => _createThread(project, providers)
+              : null,
+      conversationsLabel: 'Threads',
+      showProjects: !showRecent,
+      onShowProjectsChanged: (showProjects) => setState(() {
+        _mode = showProjects ? _T3ListMode.projects : _T3ListMode.threads;
+      }),
+      actions: [
+        IconButton(
+          tooltip: 'Open T3 Web UI',
+          icon: const Icon(Icons.open_in_new),
+          onPressed: connected ? () => widget.onOpenWebUi(null) : null,
         ),
       ],
+      projectPicker: WorkspaceProjectPicker(
+        selectedId: project?.id,
+        projects: _projectChoices(widget.projects),
+        onChanged: _creating
+            ? null
+            : (id) {
+                if (id != null) widget.onSelectedProjectChanged(id);
+              },
+      ),
+      search: _search,
+      onSearchChanged: (_) => setState(() {}),
+      notices: _notices(),
+      body: !connected &&
+              _controller.phase != T3ConnectionPhase.reconnecting &&
+              widget.projects.isEmpty &&
+              _controller.shellState.threads.isEmpty
+          ? const WorkspaceEmptySection(
+              message: 'Connect an SSH host to load T3 threads.',
+            )
+          : _threadList(
+              showRecent,
+              project,
+              matches,
+              query.isNotEmpty,
+              providersById,
+            ),
     );
   }
 
@@ -384,31 +346,18 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
         ),
       T3ConnectionPhase.reconnecting => (
           'Reconnecting…',
-          theme.colorScheme.secondary,
+          theme.colorScheme.tertiary,
         ),
       T3ConnectionPhase.connecting => (
           'Connecting…',
-          theme.colorScheme.secondary,
+          theme.colorScheme.tertiary,
         ),
       T3ConnectionPhase.disconnected => (
           'Disconnected',
           theme.colorScheme.outline,
         ),
     };
-    final status = Row(
-      children: [
-        Icon(Icons.circle, color: color, size: 8),
-        const SizedBox(width: 6),
-        Flexible(
-          child: Text(
-            label,
-            style: theme.textTheme.bodySmall,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-        ),
-      ],
-    );
+    final status = WorkspaceConnectionStatus(label: label, color: color);
     return config == null
         ? status
         : Tooltip(message: 'T3 ${config.serverVersion}', child: status);
@@ -419,6 +368,7 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
     T3ProjectShell? project,
     List<T3ThreadShell> threads,
     bool searching,
+    Map<String, T3Provider> providers,
   ) {
     if (!showRecent && project == null) {
       return ListView(
@@ -438,36 +388,29 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
       itemCount: threads.isEmpty ? 2 : threads.length + 1,
       itemBuilder: (context, index) {
         if (index == 0) {
-          return ListTile(
-            title: Text(
-              showRecent ? 'Recent threads' : project!.title,
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            subtitle: Text(
-              showRecent ? 'Newest activity first' : project!.workspaceRoot,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
+          return WorkspaceSectionHeader(
+            title: showRecent ? 'Recent threads' : project!.title,
+            subtitle:
+                showRecent ? 'Newest activity first' : project!.workspaceRoot,
           );
         }
         if (threads.isEmpty) {
-          return Padding(
-            padding: const EdgeInsets.all(24),
-            child: Center(
-              child: Text(
-                searching
-                    ? 'No matching threads'
-                    : showRecent
-                        ? 'No recent threads'
-                        : 'No threads in this project',
-              ),
-            ),
+          return WorkspaceEmptySection(
+            message: searching
+                ? 'No matching threads'
+                : showRecent
+                    ? 'No recent threads'
+                    : 'No threads in this project',
           );
         }
         final thread = threads[index - 1];
+        final provider = providers[thread.providerInstanceId];
         return _ThreadRow(
           key: ValueKey(thread.id),
           thread: thread,
+          providerLabel: provider == null
+              ? null
+              : t3AgentLabel(provider, providers.values),
           projectTitle: showRecent
               ? _controller.projectById(thread.projectId)?.title
               : null,
@@ -487,49 +430,15 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
   }
 }
 
-class _ProjectPicker extends StatelessWidget {
-  const _ProjectPicker({
-    required this.projects,
-    required this.project,
-    required this.onChanged,
-  });
-
-  final List<T3ProjectShell> projects;
-  final T3ProjectShell? project;
-  final ValueChanged<String>? onChanged;
-
-  @override
-  Widget build(BuildContext context) => DropdownButtonFormField<String>(
-        key: ValueKey(project?.id),
-        isExpanded: true,
-        initialValue: project?.id,
-        decoration: const InputDecoration(
-          labelText: 'Project',
-          prefixIcon: Icon(Icons.folder_outlined),
-        ),
-        hint: const Text(
-          'No project selected',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
-        items: [
-          for (final project in projects)
-            DropdownMenuItem(
-              value: project.id,
-              child: Text(
-                project.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-        ],
-        onChanged: onChanged == null ? null : (id) => onChanged!(id!),
-      );
-}
+Iterable<({String id, String name})> _projectChoices(
+  List<T3ProjectShell> projects,
+) =>
+    projects.map((project) => (id: project.id, name: project.title));
 
 class _ThreadRow extends StatelessWidget {
   const _ThreadRow({
     required this.thread,
+    required this.providerLabel,
     required this.projectTitle,
     required this.selected,
     required this.onTap,
@@ -538,6 +447,7 @@ class _ThreadRow extends StatelessWidget {
   });
 
   final T3ThreadShell thread;
+  final String? providerLabel;
   final String? projectTitle;
   final bool selected;
   final VoidCallback? onTap;
@@ -550,25 +460,24 @@ class _ThreadRow extends StatelessWidget {
     final pending = thread.pendingRequestCount;
     final colors = Theme.of(context).colorScheme;
 
-    return ListTile(
+    final status = WorkspaceActivityIcon(
+      running: running,
+      color: running ? colors.primary : colors.outline,
+    );
+    return WorkspaceConversationRow(
       selected: selected,
       onTap: onTap,
-      leading: SizedBox.square(
-        dimension: 24,
-        child: running
-            ? const Tooltip(
-                message: 'Active run',
-                child: CircularProgressIndicator(strokeWidth: 2.5),
-              )
-            : Icon(Icons.circle_outlined, size: 20, color: colors.outline),
-      ),
-      title: Text(thread.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+      leading: running ? Tooltip(message: 'Active run', child: status) : status,
+      title: thread.title,
       subtitle: Wrap(
         crossAxisAlignment: WrapCrossAlignment.center,
         spacing: 6,
         runSpacing: 2,
         children: [
-          T3ProviderBadge(providerInstanceId: thread.providerInstanceId),
+          T3ProviderBadge(
+            providerInstanceId: thread.providerInstanceId,
+            label: providerLabel,
+          ),
           Text(
             thread.modelSelection.model,
             maxLines: 1,
@@ -646,14 +555,13 @@ class _NewThreadDialogState extends State<_NewThreadDialog> {
         .firstOrNull;
     final provider = matchingProvider ?? widget.providers.first;
     return T3ModelPickerResult(
-      modelSelection: selection != null &&
-              matchingProvider != null &&
-              provider.models.any((m) => m.slug == selection.model)
-          ? selection
-          : T3ModelSelection(
-              instanceId: provider.instanceId,
-              model: provider.models.first.slug,
-            ),
+      modelSelection: selection ??
+          T3ModelSelection(
+            instanceId: provider.instanceId,
+            model: (provider.models.where((m) => m.isDefault).firstOrNull ??
+                    provider.models.first)
+                .slug,
+          ),
       runtimeMode: provider.supportedRuntimeModes.firstOrNull ??
           T3RuntimeMode.approvalRequired,
       interactionMode: T3InteractionMode.defaultMode,
@@ -677,50 +585,61 @@ class _NewThreadDialogState extends State<_NewThreadDialog> {
   }
 
   @override
-  Widget build(BuildContext context) => AlertDialog(
-        title: const Text('New thread'),
-        scrollable: true,
-        content: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          spacing: 12,
-          children: [
-            if (widget.projects.length > 1)
-              _ProjectPicker(
-                projects: widget.projects,
-                project: _project,
-                onChanged: (id) => setState(() {
-                  _project = widget.projects.firstWhere((p) => p.id == id);
-                  _model = _initialModel();
-                }),
-              ),
-            TextField(
-              autofocus: true,
-              decoration: const InputDecoration(labelText: 'Title'),
-              onChanged: (title) => setState(() => _title = title.trim()),
+  Widget build(BuildContext context) {
+    final selection = _model.modelSelection;
+    final provider = widget.providers
+        .where((candidate) => candidate.instanceId == selection.instanceId)
+        .firstOrNull;
+    final model = provider?.models
+        .where((candidate) => candidate.slug == selection.model)
+        .firstOrNull;
+    final agentName = provider == null
+        ? selection.instanceId
+        : t3AgentLabel(provider, widget.providers);
+
+    return NewSessionDialog(
+      title: 'New thread',
+      content: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        spacing: 12,
+        children: [
+          if (widget.projects.length > 1)
+            WorkspaceProjectPicker(
+              selectedId: _project.id,
+              projects: _projectChoices(widget.projects),
+              onChanged: (id) => setState(() {
+                _project = widget.projects.firstWhere((p) => p.id == id);
+                _model = _initialModel();
+              }),
+            )
+          else
+            SessionProjectSummary(
+              name: _project.title,
+              path: _project.workspaceRoot,
             ),
-            OutlinedButton.icon(
-              onPressed: _pickModel,
-              icon: const Icon(Icons.tune),
-              label: Text('Model · ${_model.modelSelection.model}'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
+          ModelSettingsButton(
+            agentLabel: 'Agent · $agentName',
+            label: 'Model · ${model?.name ?? selection.model}',
+            onPressed: _pickModel,
           ),
-          FilledButton(
-            onPressed: _title.isEmpty
-                ? null
-                : () => Navigator.pop(context, (
-                      title: _title,
-                      model: _model,
-                      project: _project,
-                    )),
-            child: const Text('Create'),
+          if (model == null)
+            const Text('Selection unavailable. Choose an agent and model.'),
+          TextField(
+            decoration: const InputDecoration(labelText: 'Title'),
+            onChanged: (title) => setState(() => _title = title.trim()),
           ),
         ],
-      );
+      ),
+      submitLabel: 'Create',
+      onCancel: () => Navigator.pop(context),
+      onSubmit: _title.isEmpty || model == null
+          ? null
+          : () => Navigator.pop(context, (
+                title: _title,
+                model: _model,
+                project: _project,
+              )),
+    );
+  }
 }

@@ -9,32 +9,46 @@ class ConnectionBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final connected = phase == RemoteConnectionPhase.connected;
-    final busy = phase == RemoteConnectionPhase.connecting ||
-        phase == RemoteConnectionPhase.reconnecting;
-    final color = connected
-        ? Theme.of(context).colorScheme.primary
-        : busy
-            ? Theme.of(context).colorScheme.tertiary
-            : Theme.of(context).colorScheme.outline;
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Container(
-          width: 8,
-          height: 8,
-          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-        ),
-        const SizedBox(width: 7),
-        Text(
-          connected
-              ? 'Connected'
-              : busy
-                  ? 'Connecting'
-                  : 'Offline',
-          style: Theme.of(context).textTheme.labelMedium,
-        ),
-      ],
-    );
+    final colors = Theme.of(context).colorScheme;
+    final (label, color) = switch (phase) {
+      RemoteConnectionPhase.connected => ('Connected', colors.primary),
+      RemoteConnectionPhase.connecting ||
+      RemoteConnectionPhase.reconnecting =>
+        ('Connecting', colors.tertiary),
+      RemoteConnectionPhase.disconnected => ('Offline', colors.outline),
+    };
+    return WorkspaceConnectionStatus(label: label, color: color);
   }
+}
+
+class WorkspaceConnectionStatus extends StatelessWidget {
+  const WorkspaceConnectionStatus({
+    required this.label,
+    required this.color,
+    super.key,
+  });
+
+  final String label;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) => Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 8,
+            height: 8,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 7),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.labelMedium,
+            ),
+          ),
+        ],
+      );
 }

@@ -20,6 +20,7 @@ import 'timeline_entries.dart';
 import 'turn_settings_picker.dart';
 import 'widgets/timeline_item.dart';
 import 'widgets/composer_keyboard_shortcuts.dart';
+import 'widgets/conversation_composer.dart';
 import 'widgets/user_input_panel.dart';
 import 'widgets/remote_file_actions.dart';
 import 'widgets/task_question_panel.dart';
@@ -338,19 +339,27 @@ class _TaskViewState extends State<TaskView> {
               ),
             ),
           ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          child: Row(children: [
-            PermissionPicker(
-                value: draft.permissionMode,
-                compact: true,
-                enabled: !_sending,
-                onChanged: (value) {
-                  draft.permissionMode = value;
-                  draft.changed();
-                }),
-            Expanded(
-                child: TurnSettingsPicker(
+        _Composer(
+          settings: ComposerSettingsBar(
+            leading: PermissionPicker(
+              value: draft.permissionMode,
+              compact: true,
+              enabled: !_sending,
+              onChanged: (value) {
+                draft.permissionMode = value;
+                draft.changed();
+              },
+            ),
+            trailing: SendModePicker(
+              value: _sendMode,
+              enabled: !_sending,
+              onChanged: (mode) {
+                setState(() => _sendMode = mode);
+                _draft.changed();
+              },
+              compact: true,
+            ),
+            child: TurnSettingsPicker(
               accountUsage: widget.controller.accountUsage,
               models: widget.controller.models,
               value: resolveTurnSettings(
@@ -365,37 +374,27 @@ class _TaskViewState extends State<TaskView> {
                 if (draft.disposed) return;
                 draft.setSettings(value);
               },
-            )),
-            SendModePicker(
-              value: _sendMode,
-              enabled: !_sending,
-              onChanged: (mode) {
-                setState(() => _sendMode = mode);
-                _draft.changed();
-              },
-              compact: true,
-            ),
-          ]),
-        ),
-        const Divider(height: 1),
-        if (_attachments.isNotEmpty)
-          SizedBox(
-            height: 52,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              children: [
-                for (final attachment in _attachments)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: _attachmentChip(attachment),
-                  ),
-              ],
             ),
           ),
-        if (_sending || _pickingAttachment)
-          const LinearProgressIndicator(minHeight: 2),
-        _Composer(
+          aboveInput: [
+            if (_attachments.isNotEmpty)
+              SizedBox(
+                height: 52,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  children: [
+                    for (final attachment in _attachments)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: _attachmentChip(attachment),
+                      ),
+                  ],
+                ),
+              ),
+            if (_sending || _pickingAttachment)
+              const LinearProgressIndicator(minHeight: 2),
+          ],
           controller: _composer,
           focusNode: _composerFocus,
           inputEnabled: isTaskComposerInputEnabled(
@@ -1988,6 +1987,8 @@ class _TaskHeader extends StatelessWidget {
 
 class _Composer extends StatelessWidget {
   const _Composer({
+    required this.settings,
+    required this.aboveInput,
     required this.controller,
     required this.focusNode,
     required this.inputEnabled,
@@ -2002,6 +2003,8 @@ class _Composer extends StatelessWidget {
     this.onAttach,
   });
 
+  final Widget settings;
+  final List<Widget> aboveInput;
   final TextEditingController controller;
   final FocusNode focusNode;
   final bool inputEnabled;
@@ -2016,90 +2019,74 @@ class _Composer extends StatelessWidget {
   final ValueChanged<bool>? onAttach;
 
   @override
-  Widget build(BuildContext context) => SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (prediction case final suggestion?)
-                SizedBox(
-                  width: double.infinity,
-                  child: TextButton.icon(
-                    key: const Key('composer-prediction'),
-                    style: TextButton.styleFrom(
-                      alignment: Alignment.centerLeft,
-                      minimumSize: const Size(0, 32),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    onPressed: onAcceptPrediction,
-                    icon: const Icon(Icons.auto_awesome, size: 16),
-                    label: Text(suggestion,
-                        maxLines: 1, overflow: TextOverflow.ellipsis),
+  Widget build(BuildContext context) => ConversationComposer(
+        settings: settings,
+        aboveInput: [
+          ...aboveInput,
+          if (prediction case final suggestion?)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 4, 8, 0),
+              child: SizedBox(
+                width: double.infinity,
+                child: TextButton.icon(
+                  key: const Key('composer-prediction'),
+                  style: TextButton.styleFrom(
+                    alignment: Alignment.centerLeft,
+                    minimumSize: const Size(0, 32),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
+                  onPressed: onAcceptPrediction,
+                  icon: const Icon(Icons.auto_awesome, size: 16),
+                  label: Text(suggestion,
+                      maxLines: 1, overflow: TextOverflow.ellipsis),
                 ),
-              if (completions.isNotEmpty || loadingCompletions)
-                _CompletionPicker(
-                  completions: completions,
-                  loading: loadingCompletions,
-                  onSelected: onCompletion,
-                ),
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  if (Attachments.supported)
-                    PopupMenuButton<bool>(
-                      tooltip: 'Attach image or file',
-                      enabled: onAttach != null,
-                      onSelected: onAttach,
-                      icon: const Icon(Icons.attach_file),
-                      itemBuilder: (_) => const [
-                        PopupMenuItem(value: true, child: Text('Image')),
-                        PopupMenuItem(
-                            value: false, child: Text('File or video')),
-                      ],
-                    ),
-                  Expanded(
-                    child: ComposerKeyboardShortcuts(
-                      controller: controller,
-                      onSend: sendEnabled ? onSend : null,
-                      onAcceptPrediction: onAcceptPrediction,
-                      child: TextField(
-                        controller: controller,
-                        focusNode: focusNode,
-                        enabled: inputEnabled,
-                        minLines: 1,
-                        maxLines: 5,
-                        textInputAction: TextInputAction.newline,
-                        textCapitalization: TextCapitalization.sentences,
-                        decoration: const InputDecoration(
-                          hintText: 'Message Codex',
-                          isDense: true,
-                          contentPadding: EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 10),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  IconButton.filled(
-                    tooltip: switch (sendMode) {
-                      TaskSendMode.auto => 'Send message',
-                      TaskSendMode.steer => 'Steer current turn',
-                      TaskSendMode.queue => 'Queue message',
-                    },
-                    onPressed: sendEnabled ? onSend : null,
-                    icon: Icon(switch (sendMode) {
-                      TaskSendMode.auto => Icons.arrow_upward,
-                      TaskSendMode.steer => Icons.redo,
-                      TaskSendMode.queue => Icons.schedule,
-                    }),
-                  ),
-                ],
               ),
-            ],
+            ),
+          if (completions.isNotEmpty || loadingCompletions)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: _CompletionPicker(
+                completions: completions,
+                loading: loadingCompletions,
+                onSelected: onCompletion,
+              ),
+            ),
+        ],
+        attach: Attachments.supported
+            ? PopupMenuButton<bool>(
+                tooltip: 'Attach image or file',
+                enabled: onAttach != null,
+                onSelected: onAttach,
+                icon: const Icon(Icons.attach_file),
+                itemBuilder: (_) => const [
+                  PopupMenuItem(value: true, child: Text('Image')),
+                  PopupMenuItem(value: false, child: Text('File or video')),
+                ],
+              )
+            : null,
+        input: ComposerKeyboardShortcuts(
+          controller: controller,
+          onSend: sendEnabled ? onSend : null,
+          onAcceptPrediction: onAcceptPrediction,
+          child: ComposerTextField(
+            controller: controller,
+            focusNode: focusNode,
+            enabled: inputEnabled,
+            hint: 'Message Codex',
           ),
+        ),
+        send: IconButton.filled(
+          tooltip: switch (sendMode) {
+            TaskSendMode.auto => 'Send message',
+            TaskSendMode.steer => 'Steer current turn',
+            TaskSendMode.queue => 'Queue message',
+          },
+          onPressed: sendEnabled ? onSend : null,
+          icon: Icon(switch (sendMode) {
+            TaskSendMode.auto => Icons.arrow_upward,
+            TaskSendMode.steer => Icons.redo,
+            TaskSendMode.queue => Icons.schedule,
+          }),
         ),
       );
 }

@@ -23,6 +23,9 @@ import 'package:android_ssh_codex/src/t3/ui/widgets/t3_queue_panel.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_turn_item_tile.dart';
 import 'package:android_ssh_codex/src/transport/download_queue.dart';
 import 'package:android_ssh_codex/src/transport/ssh_connector.dart';
+import 'package:android_ssh_codex/src/ui/widgets/new_session_dialog.dart';
+import 'package:android_ssh_codex/src/ui/widgets/workspace_pane.dart';
+import 'package:android_ssh_codex/src/ui/widgets/timeline_item.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_math_fork/flutter_math.dart';
@@ -120,11 +123,22 @@ void main() {
       (tester, server) async {
     await server.mountWorkspace(tester);
     final search = _hint('Search threads');
+    expect(find.byType(WorkspacePane), findsOneWidget);
+    for (final action in [
+      'Refresh tasks',
+      'Manage tasks',
+      'Add project',
+      'Edit project',
+      'Delete project',
+    ]) {
+      expect(find.byTooltip(action), findsNothing);
+    }
     expect(_modeTab('Projects'), findsOneWidget);
     expect(find.text('/workspace/project-1'), findsOneWidget);
     for (final query in [
       'antigravity thread',
       'GEMINI-PRO',
+      'GEMINI PRO',
       'feature/layout'
     ]) {
       await tester.enterText(search, query);
@@ -517,6 +531,12 @@ void main() {
       (tester, server) async {
     await server.mountWorkspace(tester);
     await _tapTooltip(tester, 'New thread');
+    expect(find.byType(NewSessionDialog), findsOneWidget);
+    expect(find.text('Agent · Codex'), findsOneWidget);
+    expect(find.text('Model · gpt-6.2-sol'), findsOneWidget);
+    expect(tester.testTextInput.isVisible, isFalse);
+    expect(tester.getCenter(find.text('Agent · Codex')).dy,
+        lessThan(tester.getCenter(_field('Title')).dy));
     await tester.enterText(_field('Title'), 'Build a widget');
     await _tap(tester, 'Model · gpt-6.2-sol');
     expect(find.byType(T3ModelPickerSheet), findsOneWidget);
@@ -548,6 +568,57 @@ void main() {
     expect(find.byTooltip('Back to threads'), findsNothing);
     expect(tester.widget<TextField>(_hint('Message T3')).controller!.text,
         'Draft across resize');
+  });
+
+  _testApp('requires an explicit choice if the project agent is missing',
+      (tester, server) async {
+    server.config = {
+      ..._serverConfig(),
+      'providers': [_provider('antigravity', 'Antigravity', 'gemini-pro')],
+    };
+    await server.mountWorkspace(tester);
+    await _tapTooltip(tester, 'New thread');
+    await tester.enterText(_field('Title'), 'No silent fallback');
+    expect(find.text('Agent · codex'), findsOneWidget);
+    await _tap(tester, 'Create');
+    expect(server.socket.commands, isEmpty);
+    expect(find.byType(NewSessionDialog), findsOneWidget);
+    await _tap(tester, 'Agent · codex');
+    await _tapFinder(
+        tester, find.widgetWithText(DropdownButtonFormField<String>, 'Agent'));
+    await _tapFinder(tester, find.text('Antigravity').last);
+    await _tap(tester, 'Apply');
+    await _tap(tester, 'Create');
+    expect(server.socket.commands.single['modelSelection'],
+        {..._antigravity, 'options': []});
+  });
+
+  _testApp('shows the selected agent and submits provider-specific options',
+      (tester, server) async {
+    server.config = _serverConfig(withProviderOptions: true);
+    await server.mountWorkspace(tester);
+    await _tapTooltip(tester, 'New thread');
+    await tester.enterText(_field('Title'), 'Provider options');
+    await _tap(tester, 'Agent · Codex');
+    final agent = find.widgetWithText(DropdownButtonFormField<String>, 'Agent');
+    await _tapFinder(tester, agent);
+    await _tapFinder(tester, find.text('Antigravity').last);
+    expect(find.text('Gemini Pro'), findsOneWidget);
+    final option = find.widgetWithText(SwitchListTile, 'Use extended thinking');
+    expect(option, findsOneWidget);
+    await _tapFinder(tester, option);
+    await _tap(tester, 'Apply');
+    expect(find.text('Agent · Antigravity'), findsOneWidget);
+    expect(find.text('Model · Gemini Pro'), findsOneWidget);
+    expect(server.socket.commands, isEmpty);
+
+    await _tap(tester, 'Create');
+    expect(server.socket.commands.single['modelSelection'], {
+      ..._antigravity,
+      'options': [
+        {'id': 'extendedThinking', 'value': true},
+      ],
+    });
   });
 
   _testApp('renders a streaming turn with math and loads earlier turns',
@@ -604,6 +675,96 @@ void main() {
     expect(streaming, findsNothing);
   });
 
+  _testApp('groups work with bounded details that update from the stream',
+      (tester, server) async {
+    final command = {
+      ...turnItem('command_execution', id: 'command-1', ordinal: 2),
+      'input': 'flutter test',
+      'output': 'Starting tests',
+      'status': 'running',
+    };
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(tester, items: [
+      _reasoning('reason-1', 1),
+      command,
+    ]);
+
+    final viewport = find.byKey(const Key('activity-viewport'));
+    expect(find.text('Command execution'), findsNothing);
+    expect(viewport, findsNothing);
+    await _tap(tester, '2 work events');
+    await _tap(tester, 'Command execution');
+    expect(find.text('Starting tests'), findsOneWidget);
+
+    final longOutput = List.generate(100, (index) => 'Line $index').join('\n');
+    server.socket.chunk(_subscribeThread, [
+      _turnUpdate({
+        ...command,
+        'output': longOutput,
+        'exitCode': 0,
+        'status': 'completed',
+      }, sequence: 12),
+      _turnUpdate(_reasoning('reason-2', 3), sequence: 13),
+      _turnUpdate(_assistant('reply', 4, 'Tests completed'), sequence: 14),
+    ]);
+    await _finishAnimations(tester);
+    final header = find.text('3 work events');
+    expect(header, findsOneWidget);
+    expect(find.text('Exit code 0'), findsOneWidget);
+    expect(find.text(longOutput), findsOneWidget);
+    expect(tester.getSize(viewport).height, lessThanOrEqualTo(320));
+    expect(find.byTooltip('Copy message').hitTestable(), findsOneWidget);
+
+    final headerPosition = tester.getTopLeft(header);
+    final scrollbar = tester.widget<Scrollbar>(find.descendant(
+      of: viewport,
+      matching: find.byType(Scrollbar),
+    ));
+    await tester.drag(viewport, const Offset(0, -180));
+    await _finishAnimations(tester);
+    expect(scrollbar.controller!.offset, greaterThan(0));
+    expect(tester.getTopLeft(header), headerPosition);
+    scrollbar.controller!
+        .jumpTo(scrollbar.controller!.position.maxScrollExtent);
+    await _finishAnimations(tester);
+    expect(
+        find.byKey(const ValueKey('reason-2')).hitTestable(), findsOneWidget);
+  });
+
+  _testApp('errors, interruptions and failed tools stay outside work groups',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(tester, items: [
+      _reasoning('before-error', 1),
+      {
+        ...turnItem('error', id: 'error-1', ordinal: 2),
+        'failure': {
+          'class': 'provider_error',
+          'message': 'Provider disconnected',
+          'code': null,
+          'retryable': true,
+        },
+      },
+      _reasoning('after-error', 3),
+      {
+        ...turnItem('run_interrupt_result', id: 'interrupt-1', ordinal: 4),
+        'message': 'Turn interrupted',
+      },
+      {
+        ...turnItem('command_execution', id: 'failed-command', ordinal: 5),
+        'input': 'flutter test',
+        'exitCode': 1,
+        'status': 'failed',
+      },
+    ]);
+
+    expect(find.byType(TimelineActivityPanel), findsNWidgets(2));
+    expect(find.byKey(const Key('activity-viewport')), findsNothing);
+    expect(find.text('Provider disconnected').hitTestable(), findsOneWidget);
+    expect(find.text('Turn interrupted').hitTestable(), findsOneWidget);
+    expect(find.text('failed').hitTestable(), findsOneWidget);
+  });
+
   _testApp('clears a sent message and preserves a rejected draft',
       (tester, server) async {
     await server.mountWorkspace(tester);
@@ -656,6 +817,7 @@ void main() {
     await server.openExistingThread(
       tester,
       items: [
+        _reasoning('before-approval', 0),
         {
           ...turnItem('approval_request', id: 'approval-item', ordinal: 1),
           'requestId': 'approval-1',
@@ -663,6 +825,7 @@ void main() {
           'prompt': 'Run the widget checks?',
           'status': 'waiting',
         },
+        _reasoning('after-approval', 2),
       ],
       requests: [
         _runtimeRequest('other-request', status: 'resolved'),
@@ -670,6 +833,7 @@ void main() {
       ],
     );
 
+    expect(find.byType(TimelineActivityPanel), findsNWidgets(2));
     expect(find.text('Run the widget checks?'), findsOneWidget);
     await tester.enterText(_field('Feedback (optional)'), 'Run the tests');
     await _tap(tester, 'Accept');
@@ -685,6 +849,7 @@ void main() {
     await server.openExistingThread(
       tester,
       items: [
+        _reasoning('before-input', 0),
         {
           ...turnItem('user_input_request', id: 'input-item', ordinal: 1),
           'requestId': 'input-1',
@@ -698,9 +863,11 @@ void main() {
           ],
           'status': 'waiting',
         },
+        _reasoning('after-input', 2),
       ],
       requests: [_runtimeRequest('input-1', kind: 'user_input')],
     );
+    expect(find.byType(TimelineActivityPanel), findsNWidgets(2));
     await tester.enterText(_field('Answer'), 'Unit tests');
     await _tap(tester, 'Submit');
     expect(server.socket.commands.single, containsPair('requestId', 'input-1'));
@@ -740,6 +907,121 @@ void main() {
     expect(commands[0]['modelSelection'], {..._antigravity, 'options': []});
     expect(commands[1], containsPair('runtimeMode', 'auto-accept-edits'));
     expect(commands[2], containsPair('interactionMode', 'plan'));
+  });
+
+  _testApp('uses the acknowledged composer agent before the stream refreshes',
+      (tester, server) async {
+    tester.view.physicalSize = const Size(320, 640);
+    server.config = {
+      ..._serverConfig(),
+      'providers': [
+        _provider('codex', 'Codex', 'gpt-6.2-sol'),
+        {
+          ..._provider('codex_work', 'Codex', 'work-model',
+              modelName: 'Work model',
+              optionDescriptors: [
+                {
+                  'id': 'fast',
+                  'label': 'Fast reply',
+                  'type': 'boolean',
+                  'currentValue': false,
+                },
+              ]),
+          'driver': 'codex',
+        },
+      ],
+    };
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(tester);
+    final settings = find.byKey(const Key('t3-composer-settings'));
+    final composer = _hint('Message T3');
+    expect(find.descendant(of: settings, matching: find.text('Codex (codex)')),
+        findsOneWidget);
+    expect(tester.getBottomLeft(settings).dy,
+        lessThan(tester.getTopLeft(composer).dy));
+    await tester.enterText(composer, 'Keep this draft');
+
+    Future<void> chooseWorkAgent() async {
+      await _tapFinder(tester, settings);
+      await _tapFinder(
+          tester, find.byType(DropdownButtonFormField<String>).first);
+      await _tap(tester, 'Codex (codex_work)');
+      await _tap(tester, 'Fast reply');
+    }
+
+    await chooseWorkAgent();
+    await _tap(tester, 'Cancel');
+    expect(server.socket.commands, isEmpty);
+    expect(
+        tester.widget<TextField>(composer).controller!.text, 'Keep this draft');
+
+    await chooseWorkAgent();
+    server.socket.nextDispatchError = 'Agent switch rejected';
+    await _tap(tester, 'Apply');
+    expect(find.textContaining('Agent switch rejected'), findsOneWidget);
+    expect(find.descendant(of: settings, matching: find.text('Codex (codex)')),
+        findsOneWidget);
+    expect(
+        tester.widget<TextField>(composer).controller!.text, 'Keep this draft');
+
+    ScaffoldMessenger.of(tester.element(settings)).hideCurrentSnackBar();
+    await _finishAnimations(tester);
+    await chooseWorkAgent();
+    await _tap(tester, 'Apply');
+    expect(
+      find.descendant(of: settings, matching: find.text('Codex (codex_work)')),
+      findsOneWidget,
+    );
+    expect(
+        find.text('Work model · approval-required · default'), findsOneWidget);
+    expect(
+        server.controller.activeThreadState.projection?.thread.modelSelection
+            .instanceId,
+        'codex');
+    await _tapTooltip(tester, 'Send message');
+
+    final commands = server.socket.commands;
+    expect(commands.map((command) => command['type']), [
+      'thread.model-selection.set',
+      'thread.model-selection.set',
+      'message.dispatch',
+    ]);
+    expect(commands[1]['modelSelection'], {
+      'instanceId': 'codex_work',
+      'model': 'work-model',
+      'options': [
+        {'id': 'fast', 'value': true},
+      ],
+    });
+    expect(commands.last['modelSelection'], commands[1]['modelSelection']);
+    expect(commands.last['text'], 'Keep this draft');
+    Future<void> publishSelection(int sequence, Object? selection) async {
+      server.socket.chunk(_subscribeThread, [
+        {
+          'kind': 'event',
+          'sequence': sequence,
+          'event': {
+            'id': 'event-$sequence',
+            'threadId': 'thread-1',
+            'type': 'thread.model-selection-updated',
+            'occurredAt': timestamp,
+            'payload': {
+              ...appThread('thread-1', title: 'Codex thread'),
+              'modelSelection': selection,
+            },
+          },
+        },
+      ]);
+      await _finishAnimations(tester);
+    }
+
+    await publishSelection(13, commands[1]['modelSelection']);
+    expect(
+        find.text('Work model · approval-required · default'), findsOneWidget);
+    await publishSelection(14, _codex);
+    expect(find.descendant(of: settings, matching: find.text('Codex (codex)')),
+        findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   _testApp('renames, pins, unpins, and archives threads from their menus',
@@ -916,6 +1198,7 @@ final class _Server {
   final openedDownloads = <DownloadEntry>[];
   Future<SavedDownload>? downloadResult;
   late _Socket socket;
+  Map<String, Object?> config = _serverConfig();
   HostProfile? connectedHost;
   HostSecret? connectedSecret;
   bool webUiOpens = true;
@@ -969,7 +1252,7 @@ final class _Server {
         return history.future;
       },
     ),
-    webSocketOpener: (_) => socket = _Socket(),
+    webSocketOpener: (_) => socket = _Socket(config),
     uploadAttachmentFn: ({
       required httpBaseUrl,
       required accessToken,
@@ -1163,6 +1446,9 @@ final class _ForwardListener extends Stream<Socket> implements ServerSocket {
 }
 
 final class _Socket extends Fake implements WebSocketChannel {
+  _Socket(this.config);
+
+  final Map<String, Object?> config;
   final _incoming = StreamController<String>();
   final _sent = <Map<String, Object?>>[];
   String? nextDispatchError;
@@ -1215,7 +1501,7 @@ final class _Socket extends Fake implements WebSocketChannel {
       return;
     }
     final result = switch (tag) {
-      'server.getConfig' => _config,
+      'server.getConfig' => config,
       _dispatchCommand => {'sequence': 13},
       _forceStopThread => {'stopped': true},
       _mintAttachment => {'attachmentId': 'attachment-${++_attachmentIds}'},
@@ -1257,7 +1543,14 @@ final class _Sink extends Fake implements WebSocketSink {
   }
 }
 
-Map<String, Object?> _provider(String id, String label, String model) => {
+Map<String, Object?> _provider(
+  String id,
+  String label,
+  String model, {
+  String? modelName,
+  List<Map<String, Object?>> optionDescriptors = const [],
+}) =>
+    {
       'instanceId': id,
       'driver': id,
       'displayName': label,
@@ -1267,22 +1560,42 @@ Map<String, Object?> _provider(String id, String label, String model) => {
       'supportedRuntimeModes': ['approval-required', 'auto-accept-edits'],
       'showInteractionModeToggle': true,
       'models': [
-        {'slug': model, 'name': model, 'capabilities': null},
+        {
+          'slug': model,
+          'name': modelName ?? model,
+          'capabilities': optionDescriptors.isEmpty
+              ? null
+              : {'optionDescriptors': optionDescriptors},
+        },
       ],
     };
 
-final _config = {
-  'environment': {
-    'environmentId': 'build',
-    'label': 'Build environment',
-    'serverVersion': '0.1.13',
-  },
-  'cwd': '/workspace',
-  'providers': [
-    _provider('codex', 'Codex', 'gpt-6.2-sol'),
-    _provider('antigravity', 'Antigravity', 'gemini-pro'),
-  ],
-};
+Map<String, Object?> _serverConfig({bool withProviderOptions = false}) => {
+      'environment': {
+        'environmentId': 'build',
+        'label': 'Build environment',
+        'serverVersion': '0.1.13',
+      },
+      'cwd': '/workspace',
+      'providers': [
+        _provider('codex', 'Codex', 'gpt-6.2-sol'),
+        _provider(
+          'antigravity',
+          'Antigravity',
+          'gemini-pro',
+          modelName: 'Gemini Pro',
+          optionDescriptors: [
+            if (withProviderOptions)
+              {
+                'id': 'extendedThinking',
+                'label': 'Use extended thinking',
+                'type': 'boolean',
+                'currentValue': false,
+              },
+          ],
+        ),
+      ],
+    };
 
 Map<String, Object?> _project(String id, String title,
         {Map<String, Object?>? model}) =>
@@ -1422,6 +1735,12 @@ Map<String, Object?> _assistant(
       'messageId': 'message-$id',
       'text': text,
       'streaming': streaming,
+    };
+
+Map<String, Object?> _reasoning(String id, int ordinal) => {
+      ...turnItem('reasoning', id: id, ordinal: ordinal),
+      'text': 'Checking the fixture',
+      'streaming': false,
     };
 
 Map<String, Object?> _visible(Map<String, Object?> item) => {

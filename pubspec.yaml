@@ -1,6 +1,6 @@
 name: android_ssh_codex
 description: A mobile Codex UI that controls a remote Codex app-server over SSH.
-version: 0.5.1+77
+version: 0.5.2+78
 publish_to: none
 
 environment:

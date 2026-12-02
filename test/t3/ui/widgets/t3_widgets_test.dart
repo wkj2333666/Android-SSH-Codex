@@ -10,6 +10,7 @@ import 'package:android_ssh_codex/src/t3/ui/widgets/t3_turn_item_tile.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_user_input_card.dart';
 import 'package:android_ssh_codex/src/ui/widgets/markdown_content.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_math_fork/flutter_math.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -177,6 +178,48 @@ void main() {
       }
     });
   }
+
+  testWidgets('T3 message bubbles align by speaker and copy the raw Markdown',
+      (tester) async {
+    final copied = <String>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied.add((call.arguments as Map)['text'] as String);
+      }
+      return null;
+    });
+    addTearDown(() =>
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+
+    final user = _item('user_message', {
+      ...messages['user_message']!,
+      'text': '**Run tests**',
+    });
+    final assistant = _item('assistant_message', {
+      ...messages['assistant_message']!,
+      'text': '**Tests passed**',
+      'streaming': false,
+    });
+    await _pumpCard(
+      tester,
+      Column(children: [
+        T3TurnItemTile(item: user),
+        T3TurnItemTile(item: assistant),
+      ]),
+    );
+
+    final buttons = find.byTooltip('Copy message');
+    expect(buttons, findsNWidgets(2));
+    expect(tester.getCenter(buttons.first).dx,
+        greaterThan(tester.getCenter(buttons.last).dx));
+    await tester.tap(buttons.first);
+    await tester.pump();
+    expect(find.byTooltip('Message copied'), findsOneWidget);
+    await tester.tap(buttons);
+    await tester.pump();
+    expect(copied, ['**Run tests**', '**Tests passed**']);
+  });
 
   final toolItems = [
     (
