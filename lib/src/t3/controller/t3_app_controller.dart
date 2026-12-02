@@ -283,7 +283,6 @@ final class T3AppController extends ChangeNotifier {
         try {
           await _keepAlive.setEnabled(true);
         } catch (error) {
-          if (!_keepAlive.isEnabled) rethrow;
           Diagnostics.record(
               't3.keepAliveEnableFailed', Diagnostics.errorFields(error));
         }
@@ -489,7 +488,9 @@ final class T3AppController extends ChangeNotifier {
     final nextAttempt = isConnected ? 0 : session.retry;
     final reconnect = isConnected
         ? _lostSocket(session, error)
-        : nextAttempt > 0 && nextAttempt < _backoff.length;
+        : nextAttempt > 0 &&
+            nextAttempt < _backoff.length &&
+            !_isFatalReconnectError(error);
     _lastError = T3ConnectionError(stage: stage, rawError: error);
     _phase = reconnect
         ? T3ConnectionPhase.reconnecting
@@ -500,6 +501,7 @@ final class T3AppController extends ChangeNotifier {
     if (!reconnect || session.revision != _revision) return;
     _retry = _timer(Duration(seconds: _backoff[nextAttempt]), () {
       if (session.revision != _revision) return;
+      _retry = null;
       unawaited(_open(selectedHost!, session.prompt, session.revision,
           retry: nextAttempt + 1));
     });
@@ -593,11 +595,6 @@ final class T3AppController extends ChangeNotifier {
         cursor: cursor,
         rawPage: page,
       );
-    } catch (error) {
-      if (_historyLoad == load) {
-        await _fail(session, T3ConnectionStage.shell, error);
-      }
-      rethrow;
     } finally {
       if (_historyLoad == load) {
         _historyLoad = null;
@@ -752,7 +749,10 @@ final class T3AppController extends ChangeNotifier {
       _checkSession(session);
       await send(session.rpc);
     } catch (error) {
-      await _fail(session, T3ConnectionStage.websocket, error);
+      if (error is T3RpcTransportException ||
+          session.client?.isClosed == true) {
+        await _fail(session, T3ConnectionStage.websocket, error);
+      }
       rethrow;
     } finally {
       session.commandsInFlight--;
@@ -808,6 +808,22 @@ final class _T3Session {
 bool _serverNotRunning(Object error) =>
     error is T3DiscoveryException &&
     error.reason == T3DiscoveryFailureReason.serverNotRunning;
+
+bool _isFatalReconnectError(Object error) => switch (error) {
+      T3ProtocolMismatchException() ||
+      HostKeyMismatchException() ||
+      T3RpcAuthorizationException() ||
+      T3DiscoveryException(
+        reason: T3DiscoveryFailureReason.binaryNotFound ||
+            T3DiscoveryFailureReason.serverNotRunning,
+      ) ||
+      T3AuthException(
+        reason: T3AuthFailureReason.unauthorized ||
+            T3AuthFailureReason.pairingFailed,
+      ) =>
+        true,
+      _ => false,
+    };
 
 bool _lostSocket(_T3Session session, Object error) =>
     session.client?.isClosed == true &&

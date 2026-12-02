@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:android_ssh_codex/src/connection_keep_alive.dart';
+import 'package:android_ssh_codex/src/diagnostics.dart';
 import 'package:android_ssh_codex/src/ports/port_forward_manager.dart';
 import 'package:android_ssh_codex/src/profiles/host_profile.dart';
 import 'package:android_ssh_codex/src/profiles/profile_store.dart';
@@ -15,6 +16,7 @@ import 'package:android_ssh_codex/src/t3/transport/t3_http_auth_client.dart';
 import 'package:android_ssh_codex/src/transport/connection_setup.dart';
 import 'package:android_ssh_codex/src/transport/ssh_connector.dart';
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
@@ -80,6 +82,22 @@ void main() {
     expect(h.keepAlive.isEnabled, isFalse);
     expect(h.starts, 0);
     expect(h.remoteRunning, isTrue);
+  });
+
+  _test('connects when enabling keep-alive fails', (h) async {
+    final failure = PlatformException(code: 'keep_alive_failed');
+    h.keepAlive.enableError = failure;
+    final failures = <Map<String, Object?>>[];
+
+    await Diagnostics.relayWhile((event, fields) {
+      if (event == 't3.keepAliveEnableFailed') failures.add(fields);
+    }, h.connect);
+
+    expect(h.controller.isConnected, isTrue);
+    expect(h.controller.lastError, isNull);
+    expect(h.sshAttempts, 1);
+    expect(h.keepAlive.isEnabled, isFalse);
+    expect(failures, [Diagnostics.errorFields(failure)]);
   });
 
   _test('server start requires explicit opt-in', (h) async {
@@ -316,6 +334,96 @@ void main() {
         hasLength(commands.length));
   });
 
+  _test('command errors reach the caller and leave live streams open',
+      (h) async {
+    final c = h.controller;
+    await h.connect();
+    await c.selectThread('thread-1');
+    final socket = h.sockets.single..holdCommands = true;
+    socket.chunk('orchestration.subscribeShell', [_shellSnapshot]);
+    socket
+        .chunk('orchestration.subscribeThread', [_threadSnapshot('thread-1')]);
+    await pumpEventQueue(times: 1);
+
+    const dispatch = 'orchestration.dispatchCommand';
+    final sending = expectLater(
+      c.sendMessage(
+        threadId: 'thread-1',
+        text: 'Hello',
+        modelSelection: T3ModelSelection.fromJson(modelSelection),
+      ),
+      throwsA(isA<T3RpcException>()
+          .having((error) => error.errorTag, 'errorTag', 'DispatchError')),
+    );
+    socket.fail(dispatch, {'_tag': 'DispatchError', 'message': 'Rejected'});
+    await sending;
+    expect(c.isConnected, isTrue);
+    expect(c.isDispatchingCommand, isFalse);
+
+    final renaming = expectLater(
+      c.renameThread('thread-1', 'Renamed'),
+      throwsA(isA<T3RpcAuthorizationException>()),
+    );
+    socket.fail(dispatch, {
+      '_tag': 'EnvironmentAuthorizationError',
+      'message': 'Missing write permission',
+      'requiredScope': 'orchestration:write',
+    });
+    await renaming;
+    expect(c.isConnected, isTrue);
+    expect(c.isDispatchingCommand, isFalse);
+    expect(c.lastError, isNull);
+
+    socket.chunk('orchestration.subscribeShell', [
+      {'kind': 'synchronized'},
+    ]);
+    socket.chunk('orchestration.subscribeThread', [_turnUpdate]);
+    await pumpEventQueue(times: 1);
+
+    expect(c.shellState.isSynchronized, isTrue);
+    expect(c.activeThreadState.sequence, 12);
+    expect(socket.closeCalls, 0);
+    expect(h.ssh.single.closeCalls, 0);
+    expect(h.tunnelCloses, 0);
+    expect(h.delays, isEmpty);
+  });
+
+  _test('HTTP history errors clear loading and preserve the connection',
+      (h) async {
+    final c = h.controller;
+    await h.connect();
+    await c.selectThread('thread-1');
+    final socket = h.sockets.single;
+    socket
+        .chunk('orchestration.subscribeThread', [_threadSnapshot('thread-1')]);
+    await pumpEventQueue(times: 1);
+
+    final page = Completer<Map<String, Object?>>();
+    h.historyPage = page.future;
+    final failure = T3HttpException(
+      uri: h.httpBase,
+      statusCode: 503,
+      message: 'History unavailable',
+    );
+    final loadingStates = <bool>[];
+    void trackLoading() => loadingStates.add(c.isLoadingOlderHistory);
+    c.addListener(trackLoading);
+    final loading = expectLater(c.loadOlderHistory(), throwsA(same(failure)));
+    expect(c.isLoadingOlderHistory, isTrue);
+    page.completeError(failure);
+    await loading;
+    c.removeListener(trackLoading);
+
+    expect(loadingStates, [true, false]);
+    expect(c.isLoadingOlderHistory, isFalse);
+    expect(c.activeThreadState.historyCursor, 'older/page');
+    expect(c.isConnected, isTrue);
+    expect(c.lastError, isNull);
+    expect(socket.closeCalls, 0);
+    expect(h.ssh.single.closeCalls, 0);
+    expect(h.tunnelCloses, 0);
+  });
+
   _test('retries with backoff and resumes streams without replaying a command',
       (h) async {
     final c = h.controller;
@@ -385,6 +493,43 @@ void main() {
     expect(h.remoteRunning, isTrue);
     expect(h.starts, 0);
   });
+
+  for (final (stage, failure) in [
+    (
+      T3ConnectionStage.descriptor,
+      const T3ProtocolMismatchException(
+        expectedVersion: 2,
+        actualVersion: 3,
+        message: 'Expected orchestration protocol 2, received 3.',
+      ),
+    ),
+    (
+      T3ConnectionStage.ssh,
+      const HostKeyMismatchException('Test host', 'expected', 'actual'),
+    ),
+  ]) {
+    _test('stops reconnecting on ${failure.runtimeType}', (h) async {
+      final c = h.controller;
+      await h.connect();
+      await h.sockets.single.drop();
+      await pumpEventQueue(times: 1);
+      expect(c.phase, T3ConnectionPhase.reconnecting);
+
+      if (stage == T3ConnectionStage.ssh) {
+        h.sshError = failure;
+      } else {
+        h.descriptorError = failure;
+      }
+      await h.fireRetry();
+
+      expect(c.phase, T3ConnectionPhase.disconnected);
+      expect(c.lastError?.stage, stage);
+      expect(c.lastError?.rawError, same(failure));
+      expect(h.delays, [const Duration(seconds: 1)]);
+      expect(h.timers.single.isActive, isFalse);
+      expect(h.sshAttempts, 2);
+    });
+  }
 
   _test('stops after five reconnect attempts', (h) async {
     await h.connect();
@@ -540,6 +685,7 @@ final class _Harness {
   late Uri wsUri;
   Future<T3Tunnel>? pendingTunnel;
   Future<Map<String, Object?>>? historyPage;
+  Object? sshError;
   Object? descriptorError;
   Map<String, Object?> config = _config;
   bool rejectShell = false;
@@ -570,6 +716,7 @@ final class _Harness {
   }) async {
     sshAttempts++;
     events.add('ssh');
+    if (sshError case final error?) throw error;
     if (sshFailures > 0) {
       sshFailures--;
       throw StateError('SSH connection failed');
@@ -674,6 +821,7 @@ final class _ManualTimer implements Timer {
 final class _KeepAlive extends ConnectionKeepAlive {
   _KeepAlive(this.events);
   final List<String> events;
+  Object? enableError;
 
   @override
   bool isEnabled = false;
@@ -685,6 +833,8 @@ final class _KeepAlive extends ConnectionKeepAlive {
     bool downloadActive = false,
   }) async {
     events.add('keepAlive:$enabled');
+    final error = enableError;
+    if (enabled && error != null) throw error;
     isEnabled = enabled;
   }
 }
@@ -795,6 +945,17 @@ final class _Socket extends Fake implements WebSocketChannel {
         'requestId': requestId(tag),
         'values': items,
       });
+
+  void fail(String tag, Map<String, Object?> error) => receive({
+        '_tag': 'Exit',
+        'requestId': requestId(tag),
+        'exit': {
+          '_tag': 'Failure',
+          'cause': [
+            {'_tag': 'Fail', 'error': error},
+          ],
+        },
+      });
 }
 
 final class _Sink extends Fake implements WebSocketSink {
@@ -809,22 +970,10 @@ final class _Sink extends Fake implements WebSocketSink {
     final tag = frame['tag'] as String;
     socket.events.add(tag);
     if (tag == 'orchestration.subscribeShell' && socket.rejectShell) {
-      socket.receive({
-        '_tag': 'Exit',
-        'requestId': frame['id'],
-        'exit': {
-          '_tag': 'Failure',
-          'cause': [
-            {
-              '_tag': 'Fail',
-              'error': {
-                '_tag': 'EnvironmentAuthorizationError',
-                'message': 'Missing shell permission',
-                'requiredScope': 'orchestration:read',
-              },
-            },
-          ],
-        },
+      socket.fail(tag, {
+        '_tag': 'EnvironmentAuthorizationError',
+        'message': 'Missing shell permission',
+        'requiredScope': 'orchestration:read',
       });
       return;
     }
