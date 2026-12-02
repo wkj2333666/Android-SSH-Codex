@@ -621,6 +621,85 @@ void main() {
         isNull);
   });
 
+  testWidgets(
+    'picker switches from Codex full access to Antigravity approval',
+    (tester) async {
+      final antigravity = T3Provider(
+        instanceId: 'antigravity',
+        driver: 'antigravity',
+        displayName: 'Antigravity',
+        enabled: true,
+        installed: true,
+        status: 'ready',
+        models: [T3ProviderModel(slug: 'gemini-4-neon', name: 'gemini-4-neon')],
+        supportedRuntimeModes: [
+          T3RuntimeMode.approvalRequired,
+          T3RuntimeMode.auto,
+        ],
+        showInteractionModeToggle: false,
+      );
+      final result = await _openPicker(
+        tester,
+        [_codexWithOmittedModes, antigravity],
+        currentSelection: _codexSolSelection,
+        currentRuntimeMode: T3RuntimeMode.fullAccess,
+      );
+      expect(find.text('gpt-6.2-sol'), findsOneWidget);
+      expect(find.text('Full access'), findsOneWidget);
+
+      await _choose(tester, 'Codex', 'Antigravity');
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('Antigravity'), findsOneWidget);
+      expect(find.text('gemini-4-neon'), findsOneWidget);
+      expect(find.text('Approval required'), findsOneWidget);
+      expect(find.text('Full access'), findsNothing);
+      final runtime = tester.widget<DropdownButton<T3RuntimeMode>>(
+        find.byType(DropdownButton<T3RuntimeMode>),
+      );
+      expect(runtime.value, T3RuntimeMode.approvalRequired);
+      expect(runtime.items!.map((item) => item.value), [
+        T3RuntimeMode.approvalRequired,
+        T3RuntimeMode.auto,
+      ]);
+
+      await _tap(tester, find.text('Apply'));
+      final selection = await result.future;
+      expect(selection?.modelSelection.toJson(), {
+        'instanceId': 'antigravity',
+        'model': 'gemini-4-neon',
+        'options': [],
+      });
+      expect(selection?.runtimeMode, T3RuntimeMode.approvalRequired);
+      expect(selection?.interactionMode, T3InteractionMode.defaultMode);
+    },
+  );
+
+  testWidgets('picker offers all runtime modes when Codex omits its list',
+      (tester) async {
+    await _openPicker(
+      tester,
+      [_codexWithOmittedModes],
+      currentSelection: _codexSolSelection,
+    );
+
+    final runtimeDropdown = find.byType(DropdownButton<T3RuntimeMode>);
+    final runtime = tester.widget<DropdownButton<T3RuntimeMode>>(
+      runtimeDropdown,
+    );
+    expect(runtime.items!.map((item) => item.value), T3RuntimeMode.values);
+
+    await _tap(tester, runtimeDropdown);
+    for (final label in [
+      'Approval required',
+      'Auto-accept edits',
+      'Auto',
+      'Full access',
+    ]) {
+      expect(find.text(label).hitTestable(), findsOneWidget);
+    }
+  });
+
   testWidgets('picker offers all runtime modes with an empty provider list',
       (tester) async {
     final result = await _openPicker(tester, []);
@@ -639,9 +718,17 @@ void main() {
 
 Future<Completer<T3ModelPickerResult?>> _openPicker(
   WidgetTester tester,
-  List<T3Provider> providers,
-) async {
+  List<T3Provider> providers, {
+  T3ModelSelection? currentSelection,
+  T3RuntimeMode currentRuntimeMode = T3RuntimeMode.approvalRequired,
+}) async {
   final result = Completer<T3ModelPickerResult?>();
+  final selection = currentSelection ??
+      T3ModelSelection(
+        instanceId: 'codex',
+        model: 'gpt-sol',
+        options: [T3OptionSelection(id: 'effort', value: 'high')],
+      );
   await _pumpCard(
     tester,
     Builder(
@@ -652,12 +739,8 @@ Future<Completer<T3ModelPickerResult?>> _openPicker(
             isScrollControlled: true,
             builder: (context) => T3ModelPickerSheet(
               providers: providers,
-              currentSelection: T3ModelSelection(
-                instanceId: 'codex',
-                model: 'gpt-sol',
-                options: [T3OptionSelection(id: 'effort', value: 'high')],
-              ),
-              currentRuntimeMode: T3RuntimeMode.approvalRequired,
+              currentSelection: selection,
+              currentRuntimeMode: currentRuntimeMode,
               currentInteractionMode: T3InteractionMode.plan,
             ),
           ));
@@ -674,6 +757,23 @@ Future<void> _choose(WidgetTester tester, String current, String next) async {
   await _tap(tester, find.text(current));
   await _tap(tester, find.text(next).hitTestable().last);
 }
+
+final _codexSolSelection = T3ModelSelection(
+  instanceId: 'codex',
+  model: 'gpt-6.2-sol',
+);
+
+final _codexWithOmittedModes = T3Provider.fromJson({
+  'instanceId': 'codex',
+  'driver': 'codex',
+  'displayName': 'Codex',
+  'enabled': true,
+  'installed': true,
+  'status': 'ready',
+  'models': [
+    {'slug': 'gpt-6.2-sol', 'name': 'gpt-6.2-sol', 'capabilities': null},
+  ],
+});
 
 final _providers = [
   T3Provider.fromJson({

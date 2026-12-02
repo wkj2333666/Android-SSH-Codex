@@ -46,9 +46,11 @@ class _T3ModelPickerSheetState extends State<T3ModelPickerSheet> {
             provider.models.isNotEmpty,
       );
 
-  List<T3RuntimeMode> get _runtimeModes => widget.providers.isEmpty
-      ? T3RuntimeMode.values
-      : _provider?.supportedRuntimeModes ?? const [];
+  List<T3RuntimeMode> get _runtimeModes {
+    final modes = _provider?.supportedRuntimeModes;
+    if (modes == null || modes.isEmpty) return T3RuntimeMode.values;
+    return modes;
+  }
 
   @override
   void initState() {
@@ -97,7 +99,7 @@ class _T3ModelPickerSheetState extends State<T3ModelPickerSheet> {
     _selectModel(model);
 
     final modes = _runtimeModes;
-    if (modes.isNotEmpty && !modes.contains(_runtimeMode)) {
+    if (!modes.contains(_runtimeMode)) {
       _runtimeMode = modes.first;
     }
     if (provider?.showInteractionModeToggle == false) {
@@ -213,6 +215,7 @@ class _T3ModelPickerSheetState extends State<T3ModelPickerSheet> {
             Text('Choose model', style: Theme.of(context).textTheme.titleLarge),
             if (provider != null) ...[
               DropdownButtonFormField<String>(
+                key: ValueKey(('provider', provider.instanceId)),
                 decoration: const InputDecoration(labelText: 'Provider'),
                 initialValue: provider.instanceId,
                 isExpanded: true,
@@ -236,6 +239,7 @@ class _T3ModelPickerSheetState extends State<T3ModelPickerSheet> {
                 },
               ),
               DropdownButtonFormField<String>(
+                key: ValueKey(('model', provider.instanceId, model?.slug)),
                 decoration: const InputDecoration(labelText: 'Model'),
                 initialValue: model?.slug,
                 isExpanded: true,
@@ -274,8 +278,10 @@ class _T3ModelPickerSheetState extends State<T3ModelPickerSheet> {
               if (_unavailableReason(candidate) case final reason?)
                 Text(
                     '${candidate.displayName ?? candidate.instanceId}: $reason'),
-            if (_runtimeModes.isNotEmpty)
+            if (provider != null || noProviders)
               DropdownButtonFormField<T3RuntimeMode>(
+                key: ValueKey(
+                    ('runtimeMode', provider?.instanceId, _runtimeMode)),
                 decoration: const InputDecoration(labelText: 'Runtime mode'),
                 initialValue: _runtimeMode,
                 isExpanded: true,
