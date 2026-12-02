@@ -134,17 +134,25 @@ void main() {
     final old = snapshot('moved', '/repo');
     catalog.replaceProjectPage([old], nextCursor: null);
     catalog.replaceUnassignedPage([old], projects: const [], nextCursor: null);
-    catalog.reconcileSharedMembership([
-      TaskSnapshot(
-        id: 'moved',
-        title: 'Moved',
-        status: TaskStatus.completed,
-        cwd: '/repo',
-        updatedAt: DateTime.utc(2026),
-        items: const [],
-        projectId: 'destination',
-      ),
-    ], 'source');
+    catalog.reconcileProjectMembership(
+        [
+          TaskSnapshot(
+            id: 'moved',
+            title: 'Moved',
+            status: TaskStatus.completed,
+            cwd: '/repo',
+            updatedAt: DateTime.utc(2026),
+            items: const [],
+            projectId: 'destination',
+          ),
+        ],
+        const RemoteProject(
+          id: 'remote:source',
+          hostId: 'pi',
+          name: 'Source',
+          cwd: '/repo',
+          remoteId: 'source',
+        ));
     expect(catalog.projectTaskIds, isEmpty);
     expect(catalog.unassignedTaskIds, isEmpty);
   });

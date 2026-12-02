@@ -260,6 +260,7 @@ final class AppController extends ChangeNotifier {
 
   List<HostProfile> _profiles = const [];
   List<RemoteProject> _projects = const [];
+  List<RemoteProject> _storedProjects = const [];
   List<RemoteModel> _models = const [];
   final AccountUsageController accountUsage = AccountUsageController();
   final PortForwardManager portForwards = PortForwardManager();
@@ -339,6 +340,8 @@ final class AppController extends ChangeNotifier {
   int _predictionRevision = 0;
   CodexRemoteApi? _unsupportedPredictionApi;
   final Map<String, DateTime> _projectActivityByCwd = {};
+  Map<String, DateTime>? _projectActivityDuringDiscovery;
+  Future<void> _projectActivityWrite = Future.value();
   String? _error;
   HostKeyChallenge? _hostKeyChallenge;
   Completer<bool>? _hostKeyCompleter;
@@ -354,7 +357,6 @@ final class AppController extends ChangeNotifier {
   JsonRpcClient? _rpc;
   CodexRemoteApi? _api;
   CodexRemoteApi? _projectDiscoveryApi;
-  CodexRemoteApi? _sharedProjectsApi;
   CodexRemoteApi? _unsupportedProjectsApi;
   CodexRemoteApi? _projectOperationApi;
   Future<void> _projectOperation = Future.value();
@@ -592,7 +594,7 @@ final class AppController extends ChangeNotifier {
   Future<void> flushWorkspace() async {
     _draftSaveTimer?.cancel();
     if (!_workspaceLoaded) return;
-    await _saveWorkspace();
+    await Future.wait([_saveWorkspace(), _projectActivityWrite]);
   }
 
   String? get selectedHostId => _selectedHostId;
@@ -709,6 +711,8 @@ final class AppController extends ChangeNotifier {
       _workspaceHostId = null;
       _models = const [];
       _projects = const [];
+      _storedProjects = const [];
+      _projectActivityByCwd.clear();
       _selectedTaskId = null;
       _selectedProjectId = null;
       _taskCatalog.clear();
@@ -729,6 +733,7 @@ final class AppController extends ChangeNotifier {
     _outboxes.remove(id);
     await portForwards.removeHost(id);
     await _saveWorkspace();
+    await _projectActivityWrite;
     await _store.deleteProfile(id);
     _profiles = await _store.readProfiles();
     notifyListeners();
@@ -754,6 +759,8 @@ final class AppController extends ChangeNotifier {
     if (!preserveWorkspace) {
       _models = const [];
       _projects = const [];
+      _storedProjects = const [];
+      _projectActivityByCwd.clear();
       _selectedProjectId = null;
       _selectedTaskId = null;
       _taskCatalog.clear();
@@ -805,15 +812,14 @@ final class AppController extends ChangeNotifier {
       if (attempt != _connectionAttempt) return;
       final secret =
           await setup.run('profileSecret', () => _store.readSecret(profile.id));
-      final projects = reconnecting || preserveWorkspace
-          ? _projects
-          : await setup.run(
-              'profileProjects', () => _store.readProjects(profile.id));
-      if (attempt != _connectionAttempt) return;
       if (!reconnecting && !preserveWorkspace) {
-        _projectActivityByCwd.clear();
-        _projects = projects;
-        _selectedProjectId = projects.firstOrNull?.id;
+        final projects = await setup.run(
+            'profileProjects', () => _store.readProjects(profile.id));
+        final activity = await setup.run(
+            'projectActivity', () => _readCachedProjectActivity(profile.id));
+        if (attempt != _connectionAttempt) return;
+        _projectActivityByCwd.addAll(activity);
+        _replaceSharedProjects(projects);
         _taskCatalog.clear();
         _historyLoadState.clear();
       }
@@ -1279,9 +1285,17 @@ final class AppController extends ChangeNotifier {
   }) async {
     final api = _api;
     final epoch = _epoch;
+    final attempt = _connectionAttempt;
+    final hostId = _workspaceHostId;
     final connecting = _connectionPhase == RemoteConnectionPhase.connecting ||
         _connectionPhase == RemoteConnectionPhase.reconnecting;
-    if (api == null || (!isConnected && !connecting)) return;
+    if (api == null ||
+        hostId == null ||
+        hostId != _selectedHostId ||
+        (!isConnected && !connecting)) {
+      return;
+    }
+    bool isCurrent() => _isCurrentSession(api, attempt, epoch, hostId);
     final operation = _refreshOperations.tryAcquire(
       api,
       epoch,
@@ -1294,24 +1308,24 @@ final class AppController extends ChangeNotifier {
         final shouldResetPages = resetNext;
         resetNext = false;
         await _syncSharedProjects(api, epoch);
-        if (api != _api || epoch != _epoch) return;
+        if (!isCurrent()) return;
         final initialProject = selectedProject;
         final token = _taskReducer.beginRefresh(epoch);
-        final unassignedFuture = api.readTaskPage();
-        final initialProjectFuture = initialProject == null
-            ? Future<RemoteTaskPage?>.value()
-            : _readProjectTasks(api, initialProject);
-        final unassignedPage = await unassignedFuture;
-        if (api != _api || epoch != _epoch) return;
+        final heads = await Future.wait([
+          api.readTaskPage(),
+          if (initialProject != null) _readProjectTasks(api, initialProject),
+        ]);
+        if (!isCurrent()) return;
+        final unassignedPage = heads.first;
         _discoverProjects(unassignedPage.tasks);
         final project = selectedProject;
         final selectedProjectId = project?.id;
         final projectPage = project == null
             ? null
             : initialProject?.id == project.id
-                ? await initialProjectFuture
+                ? heads.last
                 : await _readProjectTasks(api, project);
-        if (api != _api || epoch != _epoch) return;
+        if (!isCurrent()) return;
         if (selectedProjectId != _selectedProjectId) {
           resetNext = true;
           continue;
@@ -1365,9 +1379,9 @@ final class AppController extends ChangeNotifier {
             nextCursor: unassignedPage.nextCursor,
           );
         }
-        _taskCatalog.reconcileSharedMembership(
+        _taskCatalog.reconcileProjectMembership(
           snapshots.values,
-          project?.remoteId,
+          project,
         );
         notifyListeners();
         if (isConnected) _flushReadyQueuedPrompts();
@@ -1375,8 +1389,13 @@ final class AppController extends ChangeNotifier {
         if (queuedResetPages == null || !isConnected) break;
         resetNext = queuedResetPages;
       }
+      if (isConnected && isCurrent()) {
+        _startProjectDiscovery(api,
+            attempt: attempt, epoch: epoch, profileId: hostId);
+      }
     } catch (exception) {
       if (throwOnError) rethrow;
+      if (!isCurrent()) return;
       _error = _friendlyError(exception);
       notifyListeners();
     } finally {
@@ -1582,6 +1601,9 @@ final class AppController extends ChangeNotifier {
         page.tasks,
         nextCursor: page.nextCursor,
       );
+      if (project.isDirectoryGroup) {
+        _taskCatalog.reconcileProjectMembership(page.tasks, project);
+      }
     } catch (exception) {
       if (api == _api &&
           epoch == _epoch &&
@@ -1612,7 +1634,7 @@ final class AppController extends ChangeNotifier {
     int epoch,
     Future<T> Function(SharedProjectSync sync) action,
   ) {
-    final hostId = _selectedHostId!;
+    final hostId = _workspaceHostId!;
     final attempt = _connectionAttempt;
     void check() => _ensureCurrentSession(api, attempt, epoch, hostId);
     if (_projectOperationApi != api) {
@@ -1631,8 +1653,22 @@ final class AppController extends ChangeNotifier {
   }
 
   void _replaceSharedProjects(List<RemoteProject> projects) {
+    _storedProjects = List.unmodifiable(projects);
+    _updateProjects();
+  }
+
+  bool _updateProjects() {
+    final hostId = _workspaceHostId;
+    if (hostId == null) return false;
+    final projects = mergeRemoteProjects(
+      hostId: hostId,
+      existing: _storedProjects,
+      discoveredCwds: _projectActivityByCwd.keys,
+      activityByCwd: _projectActivityByCwd,
+    );
+    if (listEquals(projects, _projects)) return false;
     final previous = selectedProject;
-    _projects = List.unmodifiable(projects);
+    _projects = projects;
     if (!_projects.any((project) => project.id == _selectedProjectId)) {
       _selectedProjectId = _projects
               .where((project) =>
@@ -1641,7 +1677,10 @@ final class AppController extends ChangeNotifier {
               ?.id ??
           _projects.firstOrNull?.id;
       _taskCatalog.clearProjectPage();
+      _projectPageGeneration++;
+      _loadingProjectPage = false;
     }
+    return true;
   }
 
   Future<void> _syncSharedProjects(CodexRemoteApi api, int epoch) async {
@@ -1650,8 +1689,9 @@ final class AppController extends ChangeNotifier {
       await _withProjectSync<void>(api, epoch, (sync) async {
         final projects = await sync.synchronize();
         sync.checkSession();
-        _sharedProjectsApi = api;
-        _replaceSharedProjects(projects);
+        if (!listEquals(projects, _storedProjects)) {
+          _replaceSharedProjects(projects);
+        }
       });
     } on RpcRemoteException catch (error) {
       if (api != _api || epoch != _epoch) return;
@@ -1688,6 +1728,9 @@ final class AppController extends ChangeNotifier {
     }
     final previous =
         _projects.where((project) => project.id == projectId).firstOrNull;
+    if (projectId != null && (previous == null || previous.isDirectoryGroup)) {
+      throw StateError('Select a saved project to edit.');
+    }
     await _withProjectSync<void>(api, epoch, (sync) async {
       final shared = await sync.synchronize();
       sync.checkSession();
@@ -1724,7 +1767,6 @@ final class AppController extends ChangeNotifier {
       sync.checkSession();
       if (draft.remoteId == null) await _store.deleteProject(hostId, draft.id);
       sync.checkSession();
-      _sharedProjectsApi = api;
       _replaceSharedProjects([
         for (final project in shared)
           if (project.remoteId != saved.remoteId) project,
@@ -1746,18 +1788,20 @@ final class AppController extends ChangeNotifier {
     await _withProjectSync<void>(api, _epoch, (sync) async {
       final project = _projects.where((p) => p.id == projectId).firstOrNull;
       if (project == null) return;
+      if (project.isDirectoryGroup) {
+        throw StateError('Select a saved project to delete.');
+      }
       if (project.remoteId != null) await api.deleteProject(project.remoteId!);
       sync.checkSession();
       await _store.deleteProject(hostId, projectId);
       sync.checkSession();
-      _projects = _projects.where((p) => p.id != projectId).toList();
+      if (_selectedProjectId == projectId) {
+        _selectedTaskId = null;
+        _historyLoadState.clear();
+      }
+      _replaceSharedProjects(
+          _storedProjects.where((p) => p.id != projectId).toList());
     });
-    if (_selectedProjectId == projectId) {
-      _selectedProjectId = _projects.firstOrNull?.id;
-      _selectedTaskId = null;
-      _historyLoadState.clear();
-      _taskCatalog.clearProjectPage();
-    }
     notifyListeners();
     await refreshTasks(resetPages: true);
   }
@@ -1807,6 +1851,9 @@ final class AppController extends ChangeNotifier {
         page.tasks,
         nextCursor: page.nextCursor,
       );
+      if (project.isDirectoryGroup) {
+        _taskCatalog.reconcileProjectMembership(page.tasks, project);
+      }
     } catch (exception) {
       if (api == _api &&
           epoch == _epoch &&
@@ -1850,6 +1897,7 @@ final class AppController extends ChangeNotifier {
         page.tasks,
         nextCursor: page.nextCursor,
       );
+      _taskCatalog.reconcileProjectMembership(page.tasks, selectedProject);
     } catch (exception) {
       if (api == _api && epoch == _epoch) {
         _error = _friendlyError(exception);
@@ -1892,44 +1940,66 @@ final class AppController extends ChangeNotifier {
         projects: _projects,
         nextCursor: page.nextCursor,
       );
+      _taskCatalog.reconcileProjectMembership(page.tasks, selectedProject);
     } catch (exception) {
-      _error = _friendlyError(exception);
+      if (api == _api && epoch == _epoch) {
+        _error = _friendlyError(exception);
+      }
     } finally {
-      _loadingUnassignedPage = false;
-      notifyListeners();
+      if (api == _api && epoch == _epoch) {
+        _loadingUnassignedPage = false;
+        notifyListeners();
+      }
     }
   }
 
   void _discoverProjects(Iterable<TaskSnapshot> tasks) {
+    final hostId = _workspaceHostId;
+    if (hostId == null || hostId != _selectedHostId) return;
+    var changed = false;
     for (final task in tasks) {
-      final cwd = normalizeRemoteCwd(task.cwd);
-      if (cwd.isEmpty || isAnonymousWorkspacePath(cwd)) continue;
+      final cwd = unassignedProjectCwd(task.cwd, task.projectId);
+      if (cwd == null) continue;
+      final observed = _projectActivityDuringDiscovery;
+      final observedAt = observed?[cwd];
+      if (observed != null &&
+          (observedAt == null || task.updatedAt.isAfter(observedAt))) {
+        observed[cwd] = task.updatedAt;
+      }
       final current = _projectActivityByCwd[cwd];
       if (current == null || task.updatedAt.isAfter(current)) {
         _projectActivityByCwd[cwd] = task.updatedAt;
+        changed = true;
       }
     }
-    _discoverProjectCwds(tasks.map((task) => task.cwd));
+    if (!changed) return;
+    _updateProjects();
+    _cacheProjectActivity(hostId);
   }
 
-  bool _discoverProjectCwds(Iterable<String> cwds) {
-    if (_sharedProjectsApi == _api && _api != null) return false;
-    final hostId = _selectedHostId;
-    if (hostId == null) return false;
-    final projects = mergeRemoteProjects(
-      hostId: hostId,
-      existing: _projects,
-      discoveredCwds: cwds,
-      activityByCwd: _projectActivityByCwd,
-    );
-    if (listEquals(projects, _projects)) return false;
-    _projects = projects;
-    if (_selectedProjectId == null ||
-        !_projects.any((project) => project.id == _selectedProjectId)) {
-      _selectedProjectId = _projects.firstOrNull?.id;
-      _taskCatalog.clearProjectPage();
+  Future<Map<String, DateTime>> _readCachedProjectActivity(
+      String hostId) async {
+    final store = _store;
+    if (store is! ProjectDiscoveryStore) return {};
+    try {
+      await _projectActivityWrite;
+      return await (store as ProjectDiscoveryStore).readProjectActivity(hostId);
+    } catch (error) {
+      debugPrint('Could not read cached project directories: $error');
+      return {};
     }
-    return true;
+  }
+
+  void _cacheProjectActivity(String hostId) {
+    final store = _store;
+    if (store is! ProjectDiscoveryStore) return;
+    final activity = Map<String, DateTime>.of(_projectActivityByCwd);
+    _projectActivityWrite = _projectActivityWrite.then((_) async {
+      await (store as ProjectDiscoveryStore)
+          .writeProjectActivity(hostId, activity);
+    }).catchError((Object error) {
+      debugPrint('Could not cache project directories: $error');
+    });
   }
 
   void _startProjectDiscovery(
@@ -1938,9 +2008,10 @@ final class AppController extends ChangeNotifier {
     required int epoch,
     required String profileId,
   }) {
-    if (_sharedProjectsApi == api) return;
     if (identical(_projectDiscoveryApi, api)) return;
+    if (!_isCurrentSession(api, attempt, epoch, profileId)) return;
     _projectDiscoveryApi = api;
+    _projectActivityDuringDiscovery = {};
     unawaited(_discoverAllProjects(
       api,
       attempt: attempt,
@@ -1956,21 +2027,31 @@ final class AppController extends ChangeNotifier {
     required String profileId,
   }) async {
     try {
-      final activity = await api.readProjectActivity();
+      final activity = await api.readProjectActivity(
+        checkSession: () =>
+            _ensureCurrentSession(api, attempt, epoch, profileId),
+      );
       if (!_isCurrentSession(api, attempt, epoch, profileId)) return;
+      final observed = _projectActivityDuringDiscovery!;
       for (final entry in activity.entries) {
-        final cwd = normalizeRemoteCwd(entry.key);
-        if (isAnonymousWorkspacePath(cwd)) continue;
-        final current = _projectActivityByCwd[cwd];
+        final current = observed[entry.key];
         if (current == null || entry.value.isAfter(current)) {
-          _projectActivityByCwd[cwd] = entry.value;
+          observed[entry.key] = entry.value;
         }
       }
-      if (!_discoverProjectCwds(activity.keys)) return;
+      _projectActivityDuringDiscovery = null;
+      if (mapEquals(observed, _projectActivityByCwd)) return;
+      _projectActivityByCwd
+        ..clear()
+        ..addAll(observed);
+      _cacheProjectActivity(profileId);
+      final before = _selectedProjectId;
+      if (!_updateProjects()) return;
       notifyListeners();
-      await refreshTasks(resetPages: true);
+      if (before != _selectedProjectId) await refreshTasks();
     } catch (exception) {
       if (_isCurrentSession(api, attempt, epoch, profileId)) {
+        _projectActivityDuringDiscovery = null;
         debugPrint('Could not discover remote projects: $exception');
       }
     }
@@ -3434,6 +3515,7 @@ final class AppController extends ChangeNotifier {
     _epoch = _taskReducer.beginConnection(clearTasks: false);
     _approvals = const [];
     await _closeTransport(reason: 'user_disconnect');
+    await _projectActivityWrite;
     try {
       await _writeAutoConnectIntent(null);
     } catch (exception) {
@@ -3488,6 +3570,7 @@ final class AppController extends ChangeNotifier {
     _approvals = const [];
     _historyLoadState.cancelPending();
     _projectDiscoveryApi = null;
+    _projectActivityDuringDiscovery = null;
     _subscribedThreadIds = {};
     _pendingThreadSubscriptions.clear();
     _serviceTierRevisions.clear();

@@ -79,6 +79,39 @@ void main() {
     expect(invoked, isTrue);
   });
 
+  testWidgets('directory group can page past an empty head and has no edits',
+      (tester) async {
+    const group = RemoteProject(
+      id: 'cwd:pi:%2Fsrv%2Fhistory',
+      hostId: 'pi',
+      name: 'history',
+      cwd: '/srv/history',
+      isDirectoryGroup: true,
+    );
+    var invoked = false;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: TaskListPane(
+          model: TaskListPaneModel(
+            projects: const [group],
+            selectedProjectId: group.id,
+            projectTasks: const [],
+            unassignedTasks: const [],
+            connected: true,
+            hasMoreProjectTasks: true,
+          ),
+          onEditProject: () => fail('directory group cannot be edited'),
+          onDeleteProject: () => fail('directory group cannot be deleted'),
+          onLoadMoreProjectTasks: () => invoked = true,
+        ),
+      ),
+    ));
+    expect(find.byTooltip('Edit project'), findsNothing);
+    expect(find.byTooltip('Delete project'), findsNothing);
+    await tester.tap(find.byKey(const Key('load-more-project')));
+    expect(invoked, isTrue);
+  });
+
   testWidgets('project loading is not presented as an empty project',
       (tester) async {
     await tester.pumpWidget(MaterialApp(

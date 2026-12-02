@@ -26,7 +26,15 @@ abstract interface class WorkspaceStore {
   Future<void> writeWorkspace(Map<String, dynamic> value);
 }
 
-final class SecureProfileStore implements ProfileStore, WorkspaceStore {
+/// Host-scoped directory activity, independent of the shared project registry.
+abstract interface class ProjectDiscoveryStore {
+  Future<Map<String, DateTime>> readProjectActivity(String hostId);
+  Future<void> writeProjectActivity(
+      String hostId, Map<String, DateTime> activity);
+}
+
+final class SecureProfileStore
+    implements ProfileStore, WorkspaceStore, ProjectDiscoveryStore {
   SecureProfileStore([SecureKeyValueStore? storage])
       : _storage = storage ?? createSecureKeyValueStore();
 
@@ -91,6 +99,7 @@ final class SecureProfileStore implements ProfileStore, WorkspaceStore {
     await _storage.delete(key: 'fingerprint.$id.jump');
     await _storage.delete(key: 'owned.$id');
     await _storage.delete(key: 'projects.$id');
+    await _storage.delete(key: 'projectActivity.$id');
     if (await readAutoConnectHostId() == id) {
       await writeAutoConnectHostId(null);
     }
@@ -185,9 +194,36 @@ final class SecureProfileStore implements ProfileStore, WorkspaceStore {
       value: jsonEncode(projects.map((project) => project.toJson()).toList()),
     );
   }
+
+  @override
+  Future<Map<String, DateTime>> readProjectActivity(String hostId) async {
+    final value = await _storage.read(key: 'projectActivity.$hostId');
+    if (value == null) return {};
+    final activity = (jsonDecode(value) as Map).cast<String, int>();
+    return activity.map((cwd, time) =>
+        MapEntry(cwd, DateTime.fromMillisecondsSinceEpoch(time, isUtc: true)));
+  }
+
+  @override
+  Future<void> writeProjectActivity(
+      String hostId, Map<String, DateTime> activity) async {
+    final key = 'projectActivity.$hostId';
+    if (activity.isEmpty) {
+      await _storage.delete(key: key);
+      return;
+    }
+    await _storage.write(
+      key: key,
+      value: jsonEncode(activity.map(
+        (cwd, time) => MapEntry(cwd, time.millisecondsSinceEpoch),
+      )),
+    );
+  }
 }
 
-final class MemoryProfileStore implements ProfileStore, WorkspaceStore {
+final class MemoryProfileStore
+    implements ProfileStore, WorkspaceStore, ProjectDiscoveryStore {
+  final Map<String, Map<String, DateTime>> _projectActivity = {};
   Map<String, dynamic> _workspace = {};
 
   @override
@@ -227,6 +263,7 @@ final class MemoryProfileStore implements ProfileStore, WorkspaceStore {
     _fingerprints.remove('$id.jump');
     _owned.remove(id);
     _projects.remove(id);
+    _projectActivity.remove(id);
     if (_autoConnectHostId == id) _autoConnectHostId = null;
   }
 
@@ -279,6 +316,16 @@ final class MemoryProfileStore implements ProfileStore, WorkspaceStore {
   Future<void> deleteProject(String hostId, String projectId) async {
     _projects[hostId]?.remove(projectId);
     if (_projects[hostId]?.isEmpty ?? false) _projects.remove(hostId);
+  }
+
+  @override
+  Future<Map<String, DateTime>> readProjectActivity(String hostId) async =>
+      Map.of(_projectActivity[hostId] ?? const {});
+
+  @override
+  Future<void> writeProjectActivity(
+      String hostId, Map<String, DateTime> activity) async {
+    _projectActivity[hostId] = Map.of(activity);
   }
 }
 

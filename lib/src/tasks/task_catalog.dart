@@ -185,19 +185,25 @@ final class TaskCatalog {
     _unassignedExpanded = !_unassignedExpanded;
   }
 
-  void reconcileSharedMembership(
+  void reconcileProjectMembership(
     Iterable<TaskSnapshot> tasks,
-    String? selectedProjectId,
+    RemoteProject? project,
   ) {
-    final membership = {for (final task in tasks) task.id: task.projectId};
+    final snapshots = {for (final task in tasks) task.id: task};
     _unassignedTaskIds = List.unmodifiable(_unassignedTaskIds.where(
-      (id) => !membership.containsKey(id) || membership[id] == null,
+      (id) => snapshots[id]?.projectId == null,
     ));
-    if (selectedProjectId == null) return;
-    _projectTaskIds = List.unmodifiable(_projectTaskIds.where(
-      (id) =>
-          !membership.containsKey(id) || membership[id] == selectedProjectId,
-    ));
+    if (project == null ||
+        (project.remoteId == null && !project.isDirectoryGroup)) {
+      return;
+    }
+    _projectTaskIds = List.unmodifiable(_projectTaskIds.where((id) {
+      final task = snapshots[id];
+      if (task == null) return true;
+      return project.isDirectoryGroup
+          ? unassignedProjectCwd(task.cwd, task.projectId) == project.cwd
+          : task.projectId == project.remoteId;
+    }));
   }
 
   void restoreCachedProjectPage(List<String> ids) {

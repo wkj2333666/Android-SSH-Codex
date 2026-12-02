@@ -281,23 +281,29 @@ final class CodexRemoteApi {
     return Set.unmodifiable(activity.keys);
   }
 
-  Future<Map<String, DateTime>> readProjectActivity() async {
+  Future<Map<String, DateTime>> readProjectActivity({
+    void Function()? checkSession,
+  }) async {
     final activity = <String, DateTime>{};
     final seenCursors = <String>{};
     String? cursor;
     do {
+      checkSession?.call();
       final page = await readTaskPage(cursor: cursor);
+      checkSession?.call();
       for (final task in page.tasks) {
-        final cwd = task.cwd.trim();
-        if (cwd.isEmpty) continue;
+        final cwd = unassignedProjectCwd(task.cwd, task.projectId);
+        if (cwd == null) continue;
         final current = activity[cwd];
         if (current == null || task.updatedAt.isAfter(current)) {
           activity[cwd] = task.updatedAt;
         }
       }
-      final nextCursor = page.nextCursor;
-      cursor =
-          nextCursor != null && seenCursors.add(nextCursor) ? nextCursor : null;
+      cursor = page.nextCursor;
+      if (cursor != null && !seenCursors.add(cursor)) {
+        throw StateError(
+            'Task pagination repeated a cursor during project discovery.');
+      }
     } while (cursor != null);
     return Map.unmodifiable(activity);
   }
