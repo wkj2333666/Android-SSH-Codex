@@ -1,10 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'src/t3/ui/t3_app.dart';
+
 void main() {
-  runApp(
-    const MaterialApp(
-      title: 'Android SSH T3',
-      home: Scaffold(body: Center(child: Text('Android SSH T3'))),
-    ),
-  );
+  runApp(const T3App());
 }
