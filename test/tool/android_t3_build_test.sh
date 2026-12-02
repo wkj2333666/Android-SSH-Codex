@@ -164,6 +164,7 @@ grep -Fq 'get() = if (packageName == "io.github.wkj2333666.android_ssh_t3")' "$c
 grep -Fq '"T3 connection active"' "$connection_service"
 grep -Fq '"Codex connection active"' "$connection_service"
 test "$(grep -Fc '.setContentTitle(notificationTitle)' "$connection_service")" -eq 2
-grep -Fq "Text('Android SSH T3')" "$repo_root/lib/main_t3.dart"
+grep -Fq 'runApp(const T3App())' "$repo_root/lib/main_t3.dart"
+grep -Fq "title: 'Android SSH T3'" "$repo_root/lib/src/t3/ui/t3_app.dart"
 
 echo 'android_t3_build_test: PASS'
