@@ -61,6 +61,80 @@ void main() {
     expect(await Future.wait(responses), output);
   });
 
+  test('mints an attachment upload slot and accepts a void delete', () async {
+    const payload = {
+      'type': 'file',
+      'name': 'report.txt',
+      'mimeType': 'text/plain',
+      'sizeBytes': 4,
+    };
+    const slot = {
+      'attachmentId': 'a-1',
+      'relativeUrl': '/api/attachments/upload/a-1',
+      'expiresAt': 12345,
+    };
+
+    final upload = service.attachmentsCreateUploadUrl(payload);
+    final deletion = service.attachmentsDelete('a-1');
+    expect(channel.sent.map((request) => request['tag']),
+        ['attachments.createUploadUrl', 'attachments.delete']);
+    expect(channel.sent.map((request) => request['payload']), [
+      payload,
+      {'attachmentId': 'a-1'}
+    ]);
+    channel.receive([
+      {
+        '_tag': 'Exit',
+        'requestId': '1',
+        'exit': {'_tag': 'Success', 'value': slot},
+      },
+      {
+        '_tag': 'Exit',
+        'requestId': '2',
+        'exit': {'_tag': 'Success'},
+      },
+    ]);
+    expect(await upload, slot);
+    await deletion;
+  });
+
+  test('propagates application errors from both attachment RPCs', () async {
+    final requests = {
+      'attachments.createUploadUrl': service.attachmentsCreateUploadUrl({}),
+      'attachments.delete': service.attachmentsDelete('a-1'),
+    };
+    final assertions = [
+      for (final MapEntry(key: method, value: request) in requests.entries)
+        expectLater(
+          request,
+          throwsA(isA<T3RpcException>()
+              .having((error) => error.method, 'method', method)
+              .having(
+                  (error) => error.message, 'message', 'Attachment denied')),
+        ),
+    ];
+    channel.receive([
+      for (final request in channel.sent)
+        {
+          '_tag': 'Exit',
+          'requestId': request['id'],
+          'exit': {
+            '_tag': 'Failure',
+            'cause': [
+              {
+                '_tag': 'Fail',
+                'error': {
+                  '_tag': 'AttachmentError',
+                  'message': 'Attachment denied'
+                },
+              },
+            ],
+          },
+        },
+    ]);
+    await Future.wait(assertions);
+  });
+
   test('uses true-only flags and full records for subscriptions', () async {
     final responses = [
       service.subscribeShell().toList(),

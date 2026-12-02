@@ -1,19 +1,26 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:android_ssh_codex/src/connection_keep_alive.dart';
 import 'package:android_ssh_codex/src/diagnostics.dart';
+import 'package:android_ssh_codex/src/ports/port_discovery.dart';
+import 'package:android_ssh_codex/src/ports/port_forward.dart';
 import 'package:android_ssh_codex/src/ports/port_forward_manager.dart';
 import 'package:android_ssh_codex/src/profiles/host_profile.dart';
 import 'package:android_ssh_codex/src/profiles/profile_store.dart';
+import 'package:android_ssh_codex/src/profiles/secure_key_value_store.dart';
 import 'package:android_ssh_codex/src/t3/controller/t3_app_controller.dart';
 import 'package:android_ssh_codex/src/t3/model/t3_server_config.dart';
 import 'package:android_ssh_codex/src/t3/model/t3_thread_models.dart';
 import 'package:android_ssh_codex/src/t3/rpc/t3_rpc_errors.dart';
+import 'package:android_ssh_codex/src/t3/transport/t3_attachment_uploader.dart';
 import 'package:android_ssh_codex/src/t3/transport/t3_errors.dart';
 import 'package:android_ssh_codex/src/t3/transport/t3_http_auth_client.dart';
 import 'package:android_ssh_codex/src/transport/connection_setup.dart';
+import 'package:android_ssh_codex/src/transport/download_queue.dart';
+import 'package:android_ssh_codex/src/transport/file_download.dart';
 import 'package:android_ssh_codex/src/transport/ssh_connector.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/services.dart' show PlatformException;
@@ -25,6 +32,380 @@ import '../state/t3_models_and_commands_test.dart'
 import '../state/t3_shell_reducer_test.dart' show appThread;
 
 void main() {
+  _test('dispatches queue commands and propagates a rejected action',
+      (h) async {
+    final controller = h.controller;
+    await expectLater(controller.resumeQueue('thread-1'), throwsStateError);
+    await h.connect();
+    final socket = h.sockets.single;
+    final model = T3ModelSelection.fromJson(modelSelection);
+    final attachments = [_uploadedReport.toChatAttachmentJson()];
+
+    await controller.promoteQueuedRunToSteer(
+        threadId: 'thread-1', queuedRunId: 'queued', targetRunId: 'running');
+    await controller.cancelQueuedRun(threadId: 'thread-1', runId: 'queued');
+    await controller.editQueuedRun(
+      threadId: 'thread-1',
+      runId: 'queued',
+      text: 'Updated prompt',
+      modelSelection: model,
+      attachments: attachments,
+    );
+    await controller.resumeQueue('thread-1');
+    expect(socket.commands, [
+      {
+        'type': 'queued-message.promote-to-steer',
+        'commandId': 'id-1',
+        'threadId': 'thread-1',
+        'queuedRunId': 'queued',
+        'targetRunId': 'running',
+      },
+      {
+        'type': 'queued-run.cancel',
+        'commandId': 'id-2',
+        'threadId': 'thread-1',
+        'runId': 'queued',
+      },
+      {
+        'type': 'queued-run.edit',
+        'commandId': 'id-3',
+        'threadId': 'thread-1',
+        'runId': 'queued',
+        'text': 'Updated prompt',
+        'modelSelection': model.toJson(),
+        'attachments': attachments,
+      },
+      {'type': 'queue.resume', 'commandId': 'id-4', 'threadId': 'thread-1'},
+    ]);
+
+    socket.holdCommands = true;
+    final rejected = expectLater(
+      controller.cancelQueuedRun(threadId: 'thread-1', runId: 'queued'),
+      throwsA(isA<T3RpcException>().having(
+          (error) => error.message, 'message', 'Run has already started')),
+    );
+    socket.fail('orchestration.dispatchCommand',
+        {'_tag': 'DispatchError', 'message': 'Run has already started'});
+    await rejected;
+    expect(controller.isConnected, isTrue);
+  });
+
+  _test(
+      'mints, uploads through the tunnel, dispatches and discards attachments',
+      (h) async {
+    final http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => http.close(force: true));
+    h.httpBase = Uri.parse('http://127.0.0.1:${http.port}');
+    final request = Completer<
+        ({
+          String method,
+          String path,
+          String? auth,
+          String? mime,
+          List<int> bytes
+        })>();
+    http.listen((incoming) async {
+      request.complete((
+        method: incoming.method,
+        path: incoming.uri.path,
+        auth: incoming.headers.value(HttpHeaders.authorizationHeader),
+        mime: incoming.headers.value(HttpHeaders.contentTypeHeader),
+        bytes: await incoming.expand((bytes) => bytes).toList(),
+      ));
+      await incoming.response.close();
+    });
+
+    await h.connect();
+    final controller = h.controller;
+    final socket = h.sockets.single;
+    final pending = _uploadReport(controller);
+    expect(socket.payload(_mintAttachment), {
+      'type': 'file',
+      'name': 'report.txt',
+      'mimeType': 'text/plain',
+      'sizeBytes': 4,
+    });
+    socket.succeed(_mintAttachment, value: {
+      'attachmentId': 'a-1',
+      'relativeUrl': '/api/attachments/upload/a-1',
+      'expiresAt': 12345,
+    });
+    final uploaded = await pending;
+    final received = await request.future;
+    expect(received.method, 'POST');
+    expect(received.path, '/api/attachments/upload/a-1');
+    expect(received.auth, 'Bearer token-1');
+    expect(received.mime, 'text/plain');
+    expect(received.bytes, [1, 2, 3, 4]);
+    expect(uploaded.toChatAttachmentJson(),
+        _uploadedReport.toChatAttachmentJson());
+    await controller.sendMessage(
+      threadId: 'thread-1',
+      text: '',
+      modelSelection: T3ModelSelection.fromJson(modelSelection),
+      attachments: [uploaded],
+    );
+    expect(socket.commands.single,
+        containsPair('attachments', [_uploadedReport.toChatAttachmentJson()]));
+
+    final discarded = controller.discardAttachment(uploaded.id);
+    expect(socket.payload(_deleteAttachment), {'attachmentId': 'a-1'});
+    socket.succeed(_deleteAttachment);
+    await discarded;
+    expect(controller.isConnected, isTrue);
+  });
+
+  _test(
+      'attachment application errors keep the session and transport errors close it',
+      (h) async {
+    await h.connect();
+    final controller = h.controller;
+    final socket = h.sockets.single;
+    final mintRejected = expectLater(
+      _uploadReport(controller),
+      throwsA(_attachmentError(T3AttachmentUploadStep.mint, 'Upload denied')),
+    );
+    socket.fail(_mintAttachment,
+        {'_tag': 'AttachmentError', 'message': 'Upload denied'});
+    await mintRejected;
+
+    final discardRejected = expectLater(
+      controller.discardAttachment('a-1'),
+      throwsA(
+          _attachmentError(T3AttachmentUploadStep.discard, 'Delete denied')),
+    );
+    socket.fail(_deleteAttachment,
+        {'_tag': 'AttachmentError', 'message': 'Delete denied'});
+    await discardRejected;
+    await controller.resumeQueue('thread-1');
+    expect(controller.isConnected, isTrue);
+    expect(controller.lastError, isNull);
+    expect(socket.closeCalls, 0);
+    expect(h.ssh.single.closeCalls, 0);
+
+    final malformed = expectLater(
+      _uploadReport(controller),
+      throwsA(_attachmentError(T3AttachmentUploadStep.mint, 'malformedFrame')),
+    );
+    socket.succeed(_mintAttachment, value: 'not an upload slot');
+    await malformed;
+    expect(controller.isConnected, isFalse);
+    expect(controller.lastError?.stage, T3ConnectionStage.websocket);
+    expect(socket.closeCalls, 1);
+    expect(h.ssh.single.closeCalls, 1);
+  });
+
+  _test(
+      'restores and serializes workspace writes while preserving unrelated keys',
+      (h) async {
+    final rule = PortForwardRule(
+      id: 'saved',
+      hostId: h.profile.id,
+      remoteHost: 'localhost',
+      remotePort: 3000,
+      enabled: false,
+    );
+    final savedDownload = {
+      'host': h.profile.id,
+      'path': '/saved.txt',
+      'hostLabel': h.profile.label,
+      'state': 'completed',
+      'size': 4,
+      'name': 'saved.txt',
+      'uri': 'content://downloads/saved',
+    };
+    await h.store.writeWorkspace({
+      'otherPreference': {'value': true},
+      'portForwards': [rule.toJson()],
+      'downloads': [savedDownload],
+    });
+    final controller = h.controller;
+    await controller.initialize();
+    await controller.initialize();
+    expect(controller.portForwards.rules.single.toJson(), rule.toJson());
+    expect(controller.downloadQueue.entries.single.toJson(), savedDownload);
+    expect(h.storage.workspaceWrites, 1);
+    await h.connect();
+
+    final updated = rule.copyWith(label: 'Development');
+    final writeGate = Completer<void>();
+    h.storage.workspaceWriteGate = writeGate.future;
+    await controller.portForwards.upsert(updated);
+    expect(h.storage.workspaceWrites, 2);
+    controller.downloadQueue
+        .removeFromHistory(controller.downloadQueue.entries.single);
+    await pumpEventQueue(times: 1);
+    expect(h.storage.workspaceWrites, 2);
+    writeGate.complete();
+    await pumpEventQueue(times: 1);
+    expect(h.storage.workspaceWrites, 3);
+    expect(await h.store.readWorkspace(), {
+      'otherPreference': {'value': true},
+      'portForwards': [updated.toJson()],
+      'downloads': [],
+    });
+
+    await controller.portForwards.upsert(updated);
+    await controller.portForwards.retry();
+    expect(h.storage.workspaceWrites, 3);
+    await controller.deleteProfile(h.profile.id);
+    expect(await h.store.readWorkspace(), {
+      'otherPreference': {'value': true},
+      'portForwards': [],
+      'downloads': [],
+    });
+    expect(h.storage.workspaceWrites, 4);
+  });
+
+  _test('reports workspace write failure and saves on the next change',
+      (h) async {
+    final controller = h.controller;
+    await controller.initialize();
+    final failure = StateError('Storage unavailable');
+    h.storage.nextWorkspaceWriteError = failure;
+    final rule = PortForwardRule(
+      id: 'new',
+      hostId: h.profile.id,
+      remoteHost: 'localhost',
+      remotePort: 3000,
+    );
+    await controller.portForwards.upsert(rule);
+    await pumpEventQueue(times: 1);
+    expect(controller.workspaceSaveError, same(failure));
+    expect(await h.store.readWorkspace(), isEmpty);
+    final updated = rule.copyWith(label: 'Try again');
+    await controller.portForwards.upsert(updated);
+    await pumpEventQueue(times: 1);
+    expect(controller.workspaceSaveError, isNull);
+    expect(await h.store.readWorkspace(),
+        containsPair('portForwards', [updated.toJson()]));
+  });
+
+  _test('discovers on the current SSH session and rejects stale results',
+      (h) async {
+    final controller = h.controller;
+    await expectLater(controller.discoverPorts(), throwsStateError);
+    await h.connect();
+    const ports = [ListeningPort('127.0.0.1', 3000)];
+    h.discoveryResult = Future.value(ports);
+    expect(await controller.discoverPorts(), ports);
+    expect(h.discoverySsh?.client, same(h.ssh.single));
+
+    final pending = Completer<List<ListeningPort>>();
+    h.discoveryResult = pending.future;
+    final rejected = expectLater(controller.discoverPorts(), throwsStateError);
+    await controller.disconnect();
+    pending.complete(ports);
+    await rejected;
+  });
+
+  _test(
+      'validates loopback links, enables matching forwards and surfaces bind errors',
+      (h) async {
+    final controller = h.controller;
+    final manager = controller.portForwards;
+    final source = Uri.parse('https://localhost:3000/app?q=1#section');
+    await expectLater(
+        controller.forwardLoopbackUrl(h.profile.id, source), throwsStateError);
+    await h.connect();
+    for (final invalid in [
+      'http://remote.test:3000/',
+      'http://user@localhost:3000/'
+    ]) {
+      await expectLater(
+          controller.forwardLoopbackUrl(h.profile.id, Uri.parse(invalid)),
+          throwsArgumentError);
+    }
+    await expectLater(
+        controller.forwardLoopbackUrl('other-host', source), throwsStateError);
+    expect(manager.rules, isEmpty);
+
+    final occupied = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(occupied.close);
+    final rule = PortForwardRule(
+      id: 'saved',
+      hostId: h.profile.id,
+      remoteHost: 'localhost',
+      remotePort: source.port,
+      localPort: occupied.port,
+      enabled: false,
+    );
+    await manager.upsert(rule);
+    await expectLater(
+        controller.forwardLoopbackUrl(h.profile.id, source),
+        throwsA(isA<StateError>().having((error) => error.message, 'error',
+            contains('Failed to create server socket'))));
+    expect(manager.stateFor(rule.id).localPort, isNull);
+
+    await manager.upsert(rule.copyWith(localPort: 0));
+    final mapped = await controller.forwardLoopbackUrl(h.profile.id, source);
+    expect(manager.rules.single.id, rule.id);
+    expect(manager.rules.single.enabled, isTrue);
+    expect(
+        mapped,
+        source.replace(
+            host: '127.0.0.1', port: manager.stateFor(rule.id).localPort));
+    await manager.remove(rule.id);
+    final created = await controller.forwardLoopbackUrl(h.profile.id, source);
+    final newRule = manager.rules.single;
+    expect(newRule.label, 'From localhost link');
+    expect(newRule.scheme, 'https');
+    expect(created.port, manager.stateFor(newRule.id).localPort);
+  });
+
+  _test('queues and opens downloads and reports transfer and opener failures',
+      (h) async {
+    final controller = h.controller;
+    await controller.initialize();
+    await expectLater(
+        controller.enqueueRemoteFileDownload('/report.txt'), throwsStateError);
+    await h.connect();
+    await expectLater(
+        controller.enqueueRemoteFileDownload('https://example.com/report.txt'),
+        throwsArgumentError);
+    await expectLater(controller.enqueueRemoteFileDownload('report.txt'),
+        throwsArgumentError);
+    expect(controller.downloadQueue.entries, isEmpty);
+
+    final transfer = Completer<void>();
+    h.runDownload = (entry, _, progress) async {
+      expect(entry.hostId, h.profile.id);
+      expect(entry.hostLabel, h.profile.label);
+      expect(entry.path, '/workspace/results/run file.txt');
+      progress(const DownloadProgress(1, 4));
+      await transfer.future;
+      progress(const DownloadProgress(4, 4, saving: true));
+      return (name: 'run file.txt', uri: 'content://downloads/run');
+    };
+    await controller.enqueueRemoteFileDownload('results/run%20file.txt:42',
+        cwd: '/workspace');
+    await pumpEventQueue(times: 1);
+    final saved = controller.downloadQueue.entries.single;
+    expect(saved.state, DownloadState.transferring);
+    final writes = h.storage.workspaceWrites;
+    await controller.portForwards.retry();
+    await pumpEventQueue(times: 1);
+    expect(h.storage.workspaceWrites, writes);
+    transfer.complete();
+    await pumpEventQueue(times: 1);
+    expect(saved.state, DownloadState.completed);
+    expect(saved.progress.total, 4);
+    expect(await h.store.readWorkspace(),
+        containsPair('downloads', [saved.toJson()]));
+    await controller.openDownload(saved);
+    expect(h.openedDownloads, [same(saved)]);
+    final error = StateError('No viewer available');
+    h.openDownloadError = error;
+    await expectLater(controller.openDownload(saved), throwsA(same(error)));
+
+    h.runDownload = (_, __, ___) async => throw StateError('Transfer denied');
+    await controller.enqueueRemoteFileDownload('file:///unavailable.txt');
+    await pumpEventQueue(times: 1);
+    final failed = controller.downloadQueue.entries.first;
+    expect(failed.state, DownloadState.failed);
+    expect(failed.error, contains('Transfer denied'));
+  });
+
   _test('connects in stage order and tears down the local session', (h) async {
     final c = h.controller;
     final stages = <T3ConnectionStage>[];
@@ -629,15 +1010,77 @@ void _test(String name, Future<void> Function(_Harness) body) {
   });
 }
 
+const _mintAttachment = 'attachments.createUploadUrl';
+const _deleteAttachment = 'attachments.delete';
+const _uploadedReport = T3UploadedAttachment(
+    id: 'a-1',
+    type: 'file',
+    name: 'report.txt',
+    mimeType: 'text/plain',
+    sizeBytes: 4);
+
+Future<T3UploadedAttachment> _uploadReport(T3AppController controller) =>
+    controller.uploadAttachment(
+      name: 'report.txt',
+      mimeType: 'text/plain',
+      bytes: [1, 2, 3, 4],
+      isImage: false,
+    );
+
+Matcher _attachmentError(T3AttachmentUploadStep step, String message) =>
+    isA<T3AttachmentUploadException>()
+        .having((error) => error.step, 'step', step)
+        .having((error) => error.message, 'message', contains(message));
+
+final class _WorkspaceStorage implements SecureKeyValueStore {
+  final _values = <String, String?>{};
+  Future<void>? workspaceWriteGate;
+  Object? nextWorkspaceWriteError;
+  int workspaceWrites = 0;
+
+  @override
+  Future<String?> read({required String key}) async => _values[key];
+
+  @override
+  Future<void> write({required String key, required String? value}) async {
+    if (key == 'workspace.v1') {
+      workspaceWrites++;
+      if (nextWorkspaceWriteError case final error?) {
+        nextWorkspaceWriteError = null;
+        throw error;
+      }
+      final gate = workspaceWriteGate;
+      workspaceWriteGate = null;
+      await gate;
+    }
+    _values[key] = value;
+  }
+
+  @override
+  Future<void> delete({required String key}) async {
+    _values.remove(key);
+  }
+}
+
 final class _Harness {
   _Harness() {
     controller = T3AppController(
-      store: MemoryProfileStore(),
+      store: store,
       keepAlive: keepAlive,
       idGenerator: () => 'id-${++ids}',
       clock: () => now,
       sshConnect: _connect,
       tunnelOpener: _openTunnel,
+      discoverListeningPortsFn: (ssh) {
+        discoverySsh = ssh;
+        return discoveryResult!;
+      },
+      downloadWorker: (entry, cancellation, progress) =>
+          runDownload(entry, cancellation, progress),
+      openDownloadFn: (entry) async {
+        if (openDownloadError case final error?) throw error;
+        openedDownloads.add(entry);
+      },
       httpRequests: (
         descriptor: _descriptor,
         exchange: _exchange,
@@ -667,7 +1110,14 @@ final class _Harness {
     port: 22,
   );
   final now = DateTime.parse(timestamp);
-  final httpBase = Uri.parse('http://127.0.0.1:32000');
+  Uri httpBase = Uri.parse('http://127.0.0.1:32000');
+  final storage = _WorkspaceStorage();
+  late final store = SecureProfileStore(storage);
+  SshConnection? discoverySsh;
+  Future<List<ListeningPort>>? discoveryResult;
+  late DownloadWorker runDownload;
+  final openedDownloads = <DownloadEntry>[];
+  Object? openDownloadError;
   final events = <String>[];
   final ssh = <_Ssh>[];
   final sockets = <_Socket>[];
@@ -955,6 +1405,12 @@ final class _Socket extends Fake implements WebSocketChannel {
             {'_tag': 'Fail', 'error': error},
           ],
         },
+      });
+
+  void succeed(String tag, {Object? value}) => receive({
+        '_tag': 'Exit',
+        'requestId': requestId(tag),
+        'exit': {'_tag': 'Success', if (value != null) 'value': value},
       });
 }
 

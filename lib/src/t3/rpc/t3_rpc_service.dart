@@ -41,6 +41,15 @@ final class T3RpcService {
   Future<Map<String, Object?>> forceStopThread(String threadId) =>
       _request('orchestration.forceStopThread', {'threadId': threadId});
 
+  Future<Map<String, Object?>> attachmentsCreateUploadUrl(
+    Map<String, Object?> payload,
+  ) =>
+      _request('attachments.createUploadUrl', payload);
+
+  Future<void> attachmentsDelete(String attachmentId) async {
+    await _client.request('attachments.delete', {'attachmentId': attachmentId});
+  }
+
   Future<Map<String, Object?>> _request(
     String tag,
     Map<String, Object?> payload,

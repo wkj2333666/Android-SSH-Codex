@@ -1,19 +1,28 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+import '../../attachments.dart';
 import '../../connection_keep_alive.dart';
 import '../../diagnostics.dart';
+import '../../ports/port_discovery.dart';
+import '../../ports/port_forward.dart';
 import '../../ports/port_forward_manager.dart';
 import '../../profiles/host_profile.dart';
 import '../../profiles/profile_store.dart';
 import '../../transport/codex_daemon.dart';
 import '../../transport/connection_setup.dart';
+import '../../transport/download_queue.dart';
+import '../../transport/file_download.dart';
+import '../../transport/resumable_download.dart';
+import '../../transport/sftp_download_worker.dart';
 import '../../transport/ssh_connector.dart';
 import '../model/t3_commands.dart';
+import '../model/t3_queue_commands.dart';
 import '../model/t3_server_config.dart';
 import '../model/t3_shell_models.dart';
 import '../model/t3_thread_models.dart';
@@ -22,6 +31,7 @@ import '../rpc/t3_rpc_errors.dart';
 import '../rpc/t3_rpc_service.dart';
 import '../state/t3_shell_reducer.dart';
 import '../state/t3_thread_reducer.dart';
+import '../transport/t3_attachment_uploader.dart';
 import '../transport/t3_errors.dart';
 import '../transport/t3_http_auth_client.dart';
 import '../transport/t3_remote_discovery.dart';
@@ -69,6 +79,18 @@ typedef T3TunnelOpener = Future<T3Tunnel> Function({
 });
 typedef T3WebSocketOpener = WebSocketChannel Function(Uri uri);
 
+typedef T3UploadAttachmentFn = Future<T3UploadedAttachment> Function({
+  required Uri httpBaseUrl,
+  required String accessToken,
+  required String name,
+  required String mimeType,
+  required List<int> bytes,
+  required bool isImage,
+  required Future<Map<String, Object?>> Function(Map<String, Object?>)
+      createUploadUrl,
+  Future<void> Function(String)? deleteAttachment,
+});
+
 typedef T3HttpRequests = ({
   Future<T3EnvironmentDescriptor> Function(Uri) descriptor,
   Future<T3AccessToken> Function(Uri, {required String credential}) exchange,
@@ -92,6 +114,12 @@ final class T3AppController extends ChangeNotifier {
     T3HttpRequests? httpRequests,
     T3TunnelOpener? tunnelOpener,
     T3WebSocketOpener? webSocketOpener,
+    T3AttachmentUploader attachmentUploader = const T3AttachmentUploader(),
+    T3UploadAttachmentFn? uploadAttachmentFn,
+    Future<List<ListeningPort>> Function(SshConnection)?
+        discoverListeningPortsFn,
+    DownloadWorker? downloadWorker,
+    Future<void> Function(DownloadEntry)? openDownloadFn,
     String Function()? idGenerator,
     DateTime Function()? clock,
     Timer Function(Duration, void Function())? reconnectTimer,
@@ -108,10 +136,20 @@ final class T3AppController extends ChangeNotifier {
             ),
         _openTunnel = tunnelOpener ?? _defaultTunnel,
         _openWebSocket = webSocketOpener ?? WebSocketChannel.connect,
+        _attachmentUploader = attachmentUploader,
+        _uploadAttachment = uploadAttachmentFn ?? attachmentUploader.upload,
+        _discoverListeningPorts = discoverListeningPortsFn ??
+            ((ssh) => discoverListeningPorts(ssh.client)),
+        _openDownload = openDownloadFn ?? _openSavedDownload,
         _newId = idGenerator ?? _uuid,
         _clock = clock ?? (() => DateTime.now().toUtc()),
         _timer = reconnectTimer ?? Timer.new {
     _connectSsh = sshConnect ?? (sshConnector ?? SshConnector(_store)).connect;
+    downloadQueue = DownloadQueue(
+      downloadWorker ?? _publishQueuedDownload,
+      onChanged: _downloadsChanged,
+    );
+    portForwards.addListener(_portForwardsChanged);
   }
 
   final ProfileStore _store;
@@ -121,6 +159,11 @@ final class T3AppController extends ChangeNotifier {
   final T3HttpRequests _http;
   final T3TunnelOpener _openTunnel;
   final T3WebSocketOpener _openWebSocket;
+  final T3AttachmentUploader _attachmentUploader;
+  final T3UploadAttachmentFn _uploadAttachment;
+  final Future<List<ListeningPort>> Function(SshConnection)
+      _discoverListeningPorts;
+  final Future<void> Function(DownloadEntry) _openDownload;
   final String Function() _newId;
   final DateTime Function() _clock;
   final Timer Function(Duration, void Function()) _timer;
@@ -130,12 +173,19 @@ final class T3AppController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    portForwards.removeListener(_portForwardsChanged);
+    downloadQueue.dispose();
     unawaited(disconnect());
     portForwards.dispose();
     super.dispose();
   }
 
   final PortForwardManager portForwards = PortForwardManager();
+  late final DownloadQueue downloadQueue;
+  Map<String, List<Map<String, Object?>>>? _workspacePreferences;
+  Future<void> _workspaceWrite = Future.value();
+  Future<void> _workspaceWrites = Future.value();
+  Object? _workspaceSaveError;
   List<HostProfile> _profiles = const [];
   HostProfile? _selectedHost;
   T3ConnectionPhase _phase = T3ConnectionPhase.disconnected;
@@ -169,6 +219,7 @@ final class T3AppController extends ChangeNotifier {
   T3ThreadStreamState get activeThreadState => _activeThreadState;
   bool get isLoadingOlderHistory => _historyLoad != null;
   bool get isDispatchingCommand => (_session?.commandsInFlight ?? 0) > 0;
+  Object? get workspaceSaveError => _workspaceSaveError;
 
   List<T3ProjectShell> get projects => shellState.projects.values
       .where((project) => project.archivedAt == null)
@@ -197,7 +248,14 @@ final class T3AppController extends ChangeNotifier {
         : null;
     if (_disposed) return;
     _profiles = List.unmodifiable(profiles);
-    portForwards.restore(workspace?['portForwards']);
+    if (workspace != null && _workspacePreferences == null) {
+      portForwards.restore(workspace['portForwards']);
+      downloadQueue.restore(workspace['downloads']);
+      _workspacePreferences = {
+        'portForwards': _portForwardPreferences(),
+        'downloads': downloadQueue.toJson(),
+      };
+    }
     _changed();
   }
 
@@ -219,9 +277,153 @@ final class T3AppController extends ChangeNotifier {
     }
     await _store.deleteProfile(profileId);
     _tokens.removeWhere((key, _) => key.$1 == profileId);
-    await portForwards.removeHost(profileId);
+    final previousWrite = _workspaceWrite;
+    final removal = portForwards.removeHost(profileId);
+    final write = _workspaceWrite;
+    await removal;
     _profiles = List.unmodifiable(await _store.readProfiles());
     _changed();
+    if (write != previousWrite) await write;
+  }
+
+  List<Map<String, Object?>> _portForwardPreferences() =>
+      [for (final rule in portForwards.rules) rule.toJson()];
+
+  void _portForwardsChanged() =>
+      _persistWorkspace('portForwards', _portForwardPreferences());
+
+  void _downloadsChanged() =>
+      _persistWorkspace('downloads', downloadQueue.toJson());
+
+  void _persistWorkspace(String key, List<Map<String, Object?>> value) {
+    final store = _store;
+    final previous = _workspacePreferences;
+    if (previous == null || store is! WorkspaceStore) return;
+    if (jsonEncode(value) == jsonEncode(previous[key])) return;
+    final preferences = _workspacePreferences = {...previous, key: value};
+    final workspaceStore = store as WorkspaceStore;
+    final write = _workspaceWrite = _workspaceWrites.then((_) async {
+      final workspace = await workspaceStore.readWorkspace();
+      await workspaceStore.writeWorkspace({...workspace, ...preferences});
+      if (_workspaceSaveError != null) {
+        _workspaceSaveError = null;
+        _changed();
+      }
+    });
+    _workspaceWrites = write.catchError((Object error) {
+      Diagnostics.record(
+        't3.workspaceSaveFailed',
+        Diagnostics.errorFields(error),
+      );
+      _workspaceSaveError = error;
+      _changed();
+    });
+  }
+
+  Future<List<ListeningPort>> discoverPorts() async {
+    final session = _requireConnection();
+    final ssh = session.ssh;
+    if (ssh == null) throw StateError('T3 SSH connection is unavailable.');
+    final ports = await _discoverListeningPorts(ssh);
+    _checkSession(session);
+    return ports;
+  }
+
+  Future<Uri> forwardLoopbackUrl(String hostId, Uri source) async {
+    mapForwardedUri(source, 1024);
+    final session = _requireConnection();
+    if (session.host.id != hostId) {
+      throw StateError('The selected SSH host has changed.');
+    }
+    final existing = portForwards.loopbackRule(
+      hostId,
+      source.port,
+      source.host,
+    );
+    final rule = existing?.copyWith(enabled: true) ??
+        PortForwardRule(
+          id: portForwards.newId(),
+          hostId: hostId,
+          remoteHost: source.host,
+          remotePort: source.port,
+          label: 'From localhost link',
+          scheme: source.scheme,
+        );
+    await portForwards.upsert(rule);
+    _checkSession(session);
+    final state = portForwards.stateFor(rule.id);
+    final localPort = state.localPort;
+    if (localPort == null) {
+      throw StateError(state.error ?? 'Could not forward port.');
+    }
+    return mapForwardedUri(source, localPort);
+  }
+
+  Future<void> enqueueRemoteFileDownload(String href, {String? cwd}) async {
+    final path = remoteFilePath(href, cwd ?? '');
+    if (path == null) {
+      throw ArgumentError.value(href, 'href', 'Invalid remote file path.');
+    }
+    final host = _requireConnection().host;
+    downloadQueue.enqueue(host.id, path, host.label);
+  }
+
+  Future<void> openDownload(DownloadEntry entry) => _openDownload(entry);
+
+  static Future<void> _openSavedDownload(DownloadEntry entry) =>
+      switch (entry.uri) {
+        final uri? => PublicDownloadStorage.open(uri),
+        null => PublicDownloadStorage.showFolder(),
+      };
+
+  Future<SavedDownload> _publishQueuedDownload(
+    DownloadEntry entry,
+    DownloadCancellation cancellation,
+    void Function(DownloadProgress) onProgress,
+  ) async {
+    final profile =
+        _profiles.where((profile) => profile.id == entry.hostId).firstOrNull;
+    if (profile == null) throw StateError('The SSH host was removed.');
+    if (await Attachments.channel.invokeMethod<bool>('authorizeDownloads') !=
+        true) {
+      throw StateError('Allow storage access in Android settings to download.');
+    }
+    cancellation.check();
+    final cache = await PublicDownloadStorage.channel.invokeMethod<String>(
+      'stagingDirectory',
+    );
+    if (cache == null) throw StateError('No download directory.');
+    final temporary = await Directory(cache).createTemp('t3-download-');
+    try {
+      final file = File('${temporary.path}/payload.bin');
+      await downloadSftpInWorker(
+        profile: profile,
+        secret: await _store.readSecret(profile.id),
+        targetKey: await _store.readHostFingerprint(profile.id),
+        jumpKey: profile.proxyJump == null
+            ? null
+            : await _store.readHostFingerprint('${profile.id}.jump'),
+        path: entry.path,
+        destination: file.path,
+        purpose: 'download',
+        maxBytes: maxDownloadBytes,
+        cancellation: cancellation,
+        onProgress: onProgress,
+      );
+      final size = await file.length();
+      cancellation.check();
+      onProgress(DownloadProgress(size, size, saving: true));
+      return await PublicDownloadStorage.save(file.path, entry.name);
+    } finally {
+      try {
+        await temporary.delete(recursive: true);
+      } on FileSystemException catch (error) {
+        Diagnostics.record(
+          't3.downloadCleanupFailed',
+          Diagnostics.errorFields(error),
+        );
+      }
+    }
   }
 
   Future<void> connectHost(
@@ -634,15 +836,102 @@ final class T3AppController extends ChangeNotifier {
     required String threadId,
     required String text,
     required T3ModelSelection modelSelection,
+    List<T3UploadedAttachment> attachments = const [],
   }) =>
-      _dispatch((id) => T3Commands.dispatchMessage(
-            commandId: id,
-            threadId: threadId,
-            messageId: _newId(),
-            text: text,
-            modelSelection: modelSelection,
-            createdAt: _clock(),
-          ));
+      _dispatch(
+        (id) => T3Commands.dispatchMessage(
+          commandId: id,
+          threadId: threadId,
+          messageId: _newId(),
+          text: text,
+          modelSelection: modelSelection,
+          attachments: [
+            for (final attachment in attachments)
+              attachment.toChatAttachmentJson(),
+          ],
+          createdAt: _clock(),
+        ),
+      );
+
+  Future<void> promoteQueuedRunToSteer({
+    required String threadId,
+    required String queuedRunId,
+    required String targetRunId,
+  }) =>
+      _dispatch(
+        (id) => T3QueueCommands.promoteToSteer(
+          commandId: id,
+          threadId: threadId,
+          queuedRunId: queuedRunId,
+          targetRunId: targetRunId,
+        ),
+      );
+
+  Future<void> cancelQueuedRun({
+    required String threadId,
+    required String runId,
+  }) =>
+      _dispatch(
+        (id) => T3QueueCommands.cancelQueuedRun(
+          commandId: id,
+          threadId: threadId,
+          runId: runId,
+        ),
+      );
+
+  Future<void> editQueuedRun({
+    required String threadId,
+    required String runId,
+    required String text,
+    T3ModelSelection? modelSelection,
+    List<Map<String, Object?>>? attachments,
+  }) =>
+      _dispatch(
+        (id) => T3QueueCommands.editQueuedRun(
+          commandId: id,
+          threadId: threadId,
+          runId: runId,
+          text: text,
+          modelSelection: modelSelection,
+          attachments: attachments,
+        ),
+      );
+
+  Future<void> resumeQueue(String threadId) => _dispatch(
+        (id) => T3QueueCommands.resumeQueue(commandId: id, threadId: threadId),
+      );
+
+  Future<T3UploadedAttachment> uploadAttachment({
+    required String name,
+    required String mimeType,
+    required List<int> bytes,
+    required bool isImage,
+  }) async {
+    final session = _requireConnection();
+    final uploaded = await _uploadAttachment(
+      httpBaseUrl: session.tunnel!.httpBaseUrl,
+      accessToken: session.token!.accessToken,
+      name: name,
+      mimeType: mimeType,
+      bytes: bytes,
+      isImage: isImage,
+      createUploadUrl: (payload) => _commandResult(
+        session,
+        (rpc) => rpc.attachmentsCreateUploadUrl(payload),
+      ),
+      deleteAttachment: (id) =>
+          _command(session, (rpc) => rpc.attachmentsDelete(id)),
+    );
+    _checkSession(session);
+    return uploaded;
+  }
+
+  Future<void> discardAttachment(String attachmentId) =>
+      _attachmentUploader.discard(
+        attachmentId: attachmentId,
+        deleteAttachment: (id) =>
+            _command(_requireConnection(), (rpc) => rpc.attachmentsDelete(id)),
+      );
 
   Future<void> interruptActiveRun(String threadId) async {
     _requireConnection();
@@ -742,12 +1031,21 @@ final class T3AppController extends ChangeNotifier {
   }
 
   Future<void> _command(
-      _T3Session session, Future<Object?> Function(T3RpcService) send) async {
+    _T3Session session,
+    Future<Object?> Function(T3RpcService) send,
+  ) async {
+    await _commandResult(session, send);
+  }
+
+  Future<T> _commandResult<T>(
+    _T3Session session,
+    Future<T> Function(T3RpcService) send,
+  ) async {
     session.commandsInFlight++;
     _changed();
     try {
       _checkSession(session);
-      await send(session.rpc);
+      return await send(session.rpc);
     } catch (error) {
       if (error is T3RpcTransportException ||
           session.client?.isClosed == true) {

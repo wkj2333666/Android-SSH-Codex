@@ -1,21 +1,32 @@
 import 'package:flutter/material.dart';
 
+import '../../ports/port_forward.dart';
+import '../../ui/widgets/remote_file_actions.dart';
+import '../../ui/widgets/remote_port_link_scope.dart';
 import '../controller/t3_app_controller.dart';
 import '../model/t3_server_config.dart';
 import '../model/t3_shell_models.dart';
 import 't3_thread_view.dart';
+import 'widgets/t3_downloads_sheet.dart';
 import 'widgets/t3_model_picker_sheet.dart';
+import 'widgets/t3_port_forwards_sheet.dart';
 import 'widgets/t3_provider_badge.dart';
 
 class T3WorkspaceView extends StatefulWidget {
   const T3WorkspaceView({
     required this.controller,
     required this.onOpenWebUi,
+    required this.onOpenUrl,
+    this.pickAttachment,
+    this.readAttachmentBytes,
     super.key,
   });
 
   final T3AppController controller;
   final Future<void> Function(String? threadId) onOpenWebUi;
+  final Future<void> Function(Uri) onOpenUrl;
+  final T3AttachmentPicker? pickAttachment;
+  final T3AttachmentReader? readAttachmentBytes;
 
   @override
   State<T3WorkspaceView> createState() => _T3WorkspaceViewState();
@@ -38,14 +49,16 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
   }
 
   Future<void> _perform(
-      String action, Future<void> Function() operation) async {
+    String action,
+    Future<void> Function() operation,
+  ) async {
     try {
       await operation();
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not $action. $error')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Could not $action. $error')));
     }
   }
 
@@ -56,8 +69,83 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
         setState(() => _showThreadOnPhone = true);
       });
 
+  Future<void> _openRemotePortLink(
+    BuildContext linkContext,
+    Uri source,
+    Future<bool> Function(Uri) _,
+  ) =>
+      _perform('open remote port', () async {
+        mapForwardedUri(source, 1024);
+        final host = _controller.selectedHost;
+        if (host == null || !_controller.isConnected) {
+          throw StateError('Reconnect SSH to open the remote localhost link.');
+        }
+        final manager = _controller.portForwards;
+        final rule = manager.loopbackRule(host.id, source.port, source.host);
+        final localPort =
+            rule?.enabled == true ? manager.stateFor(rule!.id).localPort : null;
+        if (localPort != null) {
+          await widget.onOpenUrl(mapForwardedUri(source, localPort));
+          return;
+        }
+        final confirmed = await showDialog<bool>(
+          context: linkContext,
+          builder: (context) => AlertDialog(
+            title: const Text('Forward remote port?'),
+            content: Text(
+              'Open ${source.host}:${source.port} on '
+              '${host.label} through SSH? The local listener binds to 127.0.0.1.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('Forward and open'),
+              ),
+            ],
+          ),
+        );
+        if (confirmed != true || !mounted) return;
+        final uri = await _controller.forwardLoopbackUrl(host.id, source);
+        if (mounted) await widget.onOpenUrl(uri);
+      });
+
+  Future<void> _showPortForwards() {
+    final host = _controller.selectedHost!;
+    return showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => ListenableBuilder(
+        listenable: _controller,
+        builder: (_, __) => T3PortForwardsSheet(
+          manager: _controller.portForwards,
+          hostId: host.id,
+          hostLabel: host.label,
+          connected:
+              _controller.isConnected && _controller.selectedHostId == host.id,
+          onDiscoverPorts: _controller.discoverPorts,
+          onOpenUrl: widget.onOpenUrl,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showDownloads() => showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        builder: (_) => T3DownloadsSheet(
+          queue: _controller.downloadQueue,
+          onOpenDownload: _controller.openDownload,
+        ),
+      );
+
   Future<void> _createThread(
-          T3ProjectShell project, List<T3Provider> providers) =>
+    T3ProjectShell project,
+    List<T3Provider> providers,
+  ) =>
       _perform('create thread', () async {
         final draft = await showDialog<_NewThreadDraft>(
           context: context,
@@ -200,7 +288,9 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
   }
 
   Widget _workspacePane(
-      List<T3ProjectShell> projects, T3ProjectShell? project) {
+    List<T3ProjectShell> projects,
+    T3ProjectShell? project,
+  ) {
     final config = _config;
     final providers = [
       for (final provider in config?.providers ?? const <T3Provider>[])
@@ -235,6 +325,42 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
             ],
           ),
           actions: [
+            ListenableBuilder(
+              listenable: _controller.portForwards,
+              builder: (_, icon) {
+                final manager = _controller.portForwards;
+                final active = manager
+                    .forHost(_controller.selectedHost!.id)
+                    .where((rule) => manager.stateFor(rule.id).listening)
+                    .length;
+                return IconButton(
+                  tooltip: 'Port forwards',
+                  icon: Badge(
+                    isLabelVisible: active > 0,
+                    label: Text('$active'),
+                    child: icon,
+                  ),
+                  onPressed: _showPortForwards,
+                );
+              },
+              child: const Icon(Icons.lan_outlined),
+            ),
+            ListenableBuilder(
+              listenable: _controller.downloadQueue,
+              builder: (_, icon) {
+                final active = _controller.downloadQueue.activeCount;
+                return IconButton(
+                  tooltip: 'Downloads',
+                  icon: Badge(
+                    isLabelVisible: active > 0,
+                    label: Text('$active'),
+                    child: icon,
+                  ),
+                  onPressed: _showDownloads,
+                );
+              },
+              child: const Icon(Icons.download_outlined),
+            ),
             IconButton(
               tooltip: 'Disconnect',
               icon: const Icon(Icons.link_off),
@@ -331,10 +457,14 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
         _controller.shellState.threads[threadId];
     final reconnecting = _controller.phase == T3ConnectionPhase.reconnecting;
 
-    return Scaffold(
+    final scaffold = Scaffold(
       body: SafeArea(
         child: Column(
           children: [
+            if (_controller.workspaceSaveError case final error?)
+              ListTile(
+                title: Text('Could not save workspace preferences. $error'),
+              ),
             if (reconnecting)
               Material(
                 color: Theme.of(context).colorScheme.secondaryContainer,
@@ -381,6 +511,8 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
                               thread: thread,
                               onBack: wide ? null : _backToThreads,
                               onOpenWebUi: () => widget.onOpenWebUi(threadId),
+                              pickAttachment: widget.pickAttachment,
+                              readAttachmentBytes: widget.readAttachmentBytes,
                             ),
                           )
                         else if (wide)
@@ -395,6 +527,16 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
             ),
           ],
         ),
+      ),
+    );
+    return RemotePortLinkScope(
+      onOpen: _openRemotePortLink,
+      child: RemoteFileActions(
+        download: (href) => _controller.enqueueRemoteFileDownload(
+          href,
+          cwd: project?.workspaceRoot,
+        ),
+        child: scaffold,
       ),
     );
   }

@@ -1,18 +1,26 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:android_ssh_codex/src/attachments.dart';
 import 'package:android_ssh_codex/src/connection_keep_alive.dart';
 import 'package:android_ssh_codex/src/profiles/host_profile.dart';
 import 'package:android_ssh_codex/src/profiles/profile_store.dart';
 import 'package:android_ssh_codex/src/t3/controller/t3_app_controller.dart';
 import 'package:android_ssh_codex/src/t3/model/t3_server_config.dart';
+import 'package:android_ssh_codex/src/t3/transport/t3_attachment_uploader.dart';
 import 'package:android_ssh_codex/src/t3/transport/t3_http_auth_client.dart';
 import 'package:android_ssh_codex/src/t3/ui/t3_app.dart';
 import 'package:android_ssh_codex/src/t3/ui/t3_thread_view.dart';
+import 'package:android_ssh_codex/src/t3/ui/widgets/t3_attachment_strip.dart';
+import 'package:android_ssh_codex/src/t3/ui/widgets/t3_downloads_sheet.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_model_picker_sheet.dart';
+import 'package:android_ssh_codex/src/t3/ui/widgets/t3_port_forwards_sheet.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_provider_badge.dart';
+import 'package:android_ssh_codex/src/t3/ui/widgets/t3_queue_panel.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_turn_item_tile.dart';
+import 'package:android_ssh_codex/src/transport/download_queue.dart';
 import 'package:android_ssh_codex/src/transport/ssh_connector.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/material.dart';
@@ -27,11 +35,276 @@ const _subscribeShell = 'orchestration.subscribeShell';
 const _subscribeThread = 'orchestration.subscribeThread';
 const _dispatchCommand = 'orchestration.dispatchCommand';
 const _forceStopThread = 'orchestration.forceStopThread';
+const _mintAttachment = 'attachments.createUploadUrl';
+const _deleteAttachment = 'attachments.delete';
 
 const _codex = {'instanceId': 'codex', 'model': 'gpt-6.2-sol'};
 const _antigravity = {'instanceId': 'antigravity', 'model': 'gemini-pro'};
 
 void main() {
+  _testApp('steers, edits, cancels and resumes from the thread queue panel',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(
+      tester,
+      activeRun: true,
+      queuedRun: true,
+    );
+
+    expect(find.byType(T3QueuePanel), findsOneWidget);
+    expect(find.text('Queued prompt'), findsOneWidget);
+    server.socket.nextDispatchError = 'Steer target changed';
+    await _tap(tester, 'Steer now');
+    expect(find.textContaining('Could not steer queued run.'), findsOneWidget);
+    expect(find.textContaining('Steer target changed'), findsOneWidget);
+    expect(server.controller.isConnected, isTrue);
+    await _tap(tester, 'Steer now');
+    expect(find.textContaining('Steer target changed'), findsNothing);
+
+    await _tap(tester, 'Edit');
+    expect(find.text('Edit queued message'), findsOneWidget);
+    await tester.enterText(find.byType(TextFormField), 'Updated queued prompt');
+    await _tap(tester, 'Save');
+    await _tap(tester, 'Cancel');
+    await _tap(tester, 'Resume queue');
+    final commands = server.socket.commands;
+    expect(commands.map((command) => command['type']), [
+      'queued-message.promote-to-steer',
+      'queued-message.promote-to-steer',
+      'queued-run.edit',
+      'queued-run.cancel',
+      'queue.resume',
+    ]);
+    expect(commands[1], containsPair('queuedRunId', 'run-queued'));
+    expect(commands[1], containsPair('targetRunId', 'run-1'));
+    expect(commands[2], containsPair('text', 'Updated queued prompt'));
+    expect(commands[2], containsPair('runId', 'run-queued'));
+    expect(commands[3], containsPair('runId', 'run-queued'));
+    expect(commands[4], containsPair('threadId', 'thread-1'));
+  });
+
+  _testApp(
+      'retries a failed attachment and preserves it across a rejected send',
+      (tester, server) async {
+    server.picker = ({required image}) async {
+      expect(image, isFalse);
+      return _draftFile;
+    };
+    final firstUpload = Completer<void>();
+    server.uploadGate = firstUpload.future;
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(tester);
+    final field = _field('Message');
+    final send = find.ancestor(
+      of: find.text('Send'),
+      matching: find.bySubtype<FilledButton>(),
+    );
+    await tester.enterText(field, 'Summarize this report');
+
+    await _chooseAttachment(tester, 'Attach file');
+    expect(
+        _attachments(tester).single.status, T3DraftAttachmentStatus.uploading);
+    expect(tester.widget<FilledButton>(send).onPressed, isNull);
+    firstUpload.completeError(StateError('Upload retry needed'));
+    await tester.pumpAndSettle();
+    expect(_attachments(tester).single.status, T3DraftAttachmentStatus.failed);
+    expect(find.byTooltip('Retry report.txt'), findsOneWidget);
+    expect(tester.widget<FilledButton>(send).onPressed, isNull);
+
+    server.uploadGate = null;
+    await _tapTooltip(tester, 'Retry report.txt');
+    final attached = _attachments(tester).single;
+    expect(attached.status, T3DraftAttachmentStatus.ready);
+    expect(server.uploadedBytes, [
+      [1, 2, 3, 4],
+      [1, 2, 3, 4]
+    ]);
+    expect(server.readPaths, [_draftFile.path]);
+    expect(server.socket.payload(_mintAttachment), {
+      'type': 'file',
+      'name': 'report.txt',
+      'mimeType': 'text/plain',
+      'sizeBytes': 4,
+    });
+
+    server.socket.nextDispatchError = 'Attachment message rejected';
+    await _tap(tester, 'Send');
+    expect(find.textContaining('Attachment message rejected'), findsOneWidget);
+    expect(tester.widget<TextField>(field).controller!.text,
+        'Summarize this report');
+    expect(_attachments(tester).single.uploaded, same(attached.uploaded));
+    expect(server.socket.deletedAttachments, isEmpty);
+    expect(server.controller.isConnected, isTrue);
+
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    await _tap(tester, 'Send');
+    expect(find.byType(T3AttachmentStrip), findsNothing);
+    expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+    expect(server.socket.commands, hasLength(2));
+    for (final command in server.socket.commands) {
+      expect(command, containsPair('text', 'Summarize this report'));
+      expect(
+          command,
+          containsPair(
+              'attachments', [attached.uploaded!.toChatAttachmentJson()]));
+    }
+    expect(server.socket.deletedAttachments, isEmpty);
+  });
+
+  _testApp(
+      'removes uploaded drafts, discards on close, and sends an image alone',
+      (tester, server) async {
+    server.picker = ({required image}) async {
+      expect(image, isTrue);
+      return const LocalAttachment(
+        name: 'diagram.png',
+        path: '/picked/diagram.png',
+        size: 4,
+        isImage: true,
+        mimeType: 'image/png',
+      );
+    };
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(tester);
+
+    await _chooseAttachment(tester, 'Attach image');
+    await tester.pumpAndSettle();
+    expect(_attachments(tester).single.uploaded?.type, 'image');
+    final removed = _attachments(tester).single.uploaded!.id;
+    await _tapTooltip(tester, 'Remove diagram.png');
+    expect(find.byType(T3AttachmentStrip), findsNothing);
+    expect(server.socket.deletedAttachments, [removed]);
+
+    await _chooseAttachment(tester, 'Attach image');
+    await tester.pumpAndSettle();
+    final sent = _attachments(tester).single.uploaded!;
+    await _tap(tester, 'Send');
+    expect(server.socket.commands.single, containsPair('text', ''));
+    expect(server.socket.commands.single,
+        containsPair('attachments', [sent.toChatAttachmentJson()]));
+    expect(server.socket.deletedAttachments, [removed]);
+
+    await _chooseAttachment(tester, 'Attach image');
+    await tester.pumpAndSettle();
+    final abandoned = _attachments(tester).single.uploaded!.id;
+    await _tapTooltip(tester, 'Back');
+    expect(find.byType(T3ThreadView), findsNothing);
+    expect(server.socket.deletedAttachments, [removed, abandoned]);
+  });
+
+  _testApp('opens the workspace port forwards and downloads sheets',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    await _tapTooltip(tester, 'Port forwards');
+    expect(find.byType(T3PortForwardsSheet), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await _tapTooltip(tester, 'Downloads');
+    expect(find.byType(T3DownloadsSheet), findsOneWidget);
+    expect(find.text('No downloads yet'), findsOneWidget);
+  });
+
+  _testApp('confirms a Markdown localhost forward and reuses the listener',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(tester, items: [
+      _assistant('dev', 1, '[Open app](http://localhost:3000/app?q=1#view)'),
+    ]);
+    await _tapMarkdownLink(tester, 'Open app');
+    await tester.pumpAndSettle();
+    expect(find.text('Forward remote port?'), findsOneWidget);
+    expect(server.controller.portForwards.rules, isEmpty);
+    await _tap(tester, 'Cancel');
+    expect(server.openedUris, isEmpty);
+    expect(server.controller.portForwards.rules, isEmpty);
+
+    final listener = _ForwardListener();
+    await IOOverrides.runZoned(
+      () async {
+        await _tapMarkdownLink(tester, 'Open app');
+        await tester.pumpAndSettle();
+        expect(find.text('Forward remote port?'), findsOneWidget);
+        await _tap(tester, 'Forward and open');
+      },
+      serverSocketBind: (address, port,
+          {backlog = 0, v6Only = false, shared = false}) async {
+        expect(address, InternetAddress.loopbackIPv4);
+        expect(port, 3000);
+        return listener;
+      },
+    );
+    final manager = server.controller.portForwards;
+    final rule = manager.rules.single;
+    final localPort = manager.stateFor(rule.id).localPort;
+    expect(localPort, listener.port);
+    final forwarded = Uri.parse('http://127.0.0.1:$localPort/app?q=1#view');
+    expect(server.openedUris, [forwarded]);
+
+    server.webUiOpens = false;
+    await _tapMarkdownLink(tester, 'Open app');
+    await tester.pumpAndSettle();
+    expect(find.text('Forward remote port?'), findsNothing);
+    expect(server.openedUris, [forwarded, forwarded]);
+    expect(manager.rules.single.id, rule.id);
+    expect(find.textContaining('Could not open URL.'), findsOneWidget);
+
+    await _tapTooltip(tester, 'Back');
+    final badge = tester.widget<Badge>(find.descendant(
+      of: find.byTooltip('Port forwards'),
+      matching: find.byType(Badge),
+    ));
+    expect(badge.isLabelVisible, isTrue);
+    expect((badge.label as Text).data, '1');
+    await _tapTooltip(tester, 'Port forwards');
+    await _tap(tester, 'Open HTTP URL');
+    expect(
+        find.descendant(
+          of: find.byType(T3PortForwardsSheet),
+          matching: find.textContaining('Could not open URL.'),
+        ),
+        findsOneWidget);
+  });
+
+  _testApp('confirms a Markdown remote file and downloads from the project',
+      (tester, server) async {
+    final workerResult = Completer<SavedDownload>();
+    server.downloadResult = workerResult.future;
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(tester, items: [
+      _assistant('report', 1, '[Remote report](reports/latest%20build.txt)'),
+    ]);
+    await _tapMarkdownLink(tester, 'Remote report');
+    await tester.pumpAndSettle();
+    expect(find.text('Download remote file?'), findsOneWidget);
+    expect(server.controller.downloadQueue.entries, isEmpty);
+    await _tap(tester, 'Cancel');
+    expect(server.downloads, isEmpty);
+
+    await _tapMarkdownLink(tester, 'Remote report');
+    await tester.pumpAndSettle();
+    await _tap(tester, 'Download');
+    final entry = server.controller.downloadQueue.entries.single;
+    expect(server.downloads, [same(entry)]);
+    expect(entry.path, '/workspace/project-1/reports/latest build.txt');
+    expect(entry.hostId, 'host-1');
+    expect(entry.state, DownloadState.transferring);
+    await _tapTooltip(tester, 'Back');
+    final badge = tester.widget<Badge>(find.descendant(
+      of: find.byTooltip('Downloads'),
+      matching: find.byType(Badge),
+    ));
+    expect(badge.isLabelVisible, isTrue);
+    expect((badge.label as Text).data, '1');
+    workerResult.complete(
+        (name: 'latest build.txt', uri: 'content://downloads/report'));
+    await tester.pumpAndSettle();
+    await _tapTooltip(tester, 'Downloads');
+    expect(find.text('latest build.txt'), findsOneWidget);
+    await _tap(tester, 'Open');
+    expect(server.openedDownloads, [same(entry)]);
+  });
+
   _testApp('adds and connects an SSH host after fingerprint approval',
       (tester, server) async {
     server.requiresHostKey = true;
@@ -415,6 +688,41 @@ Future<void> _tap(WidgetTester tester, String label) async {
   await tester.pumpAndSettle();
 }
 
+Future<void> _tapTooltip(WidgetTester tester, String tooltip) async {
+  await tester.tap(find.byTooltip(tooltip));
+  await tester.pumpAndSettle();
+}
+
+Future<void> _tapMarkdownLink(WidgetTester tester, String label) {
+  final editor = tester.state<EditableTextState>(find.text(label));
+  final render = editor.renderEditable;
+  final box = render
+      .getBoxesForSelection(
+          TextSelection(baseOffset: 0, extentOffset: label.length))
+      .first;
+  return tester.tapAt(render.localToGlobal(box.toRect().center));
+}
+
+Future<void> _chooseAttachment(WidgetTester tester, String option) async {
+  await _tapTooltip(tester, 'Attach');
+  await tester.tap(find.text(option));
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 300));
+  await tester.pump();
+}
+
+List<T3DraftAttachment> _attachments(WidgetTester tester) => tester
+    .widget<T3AttachmentStrip>(find.byType(T3AttachmentStrip))
+    .attachments;
+
+const _draftFile = LocalAttachment(
+  name: 'report.txt',
+  path: '/picked/report.txt',
+  size: 4,
+  isImage: false,
+  mimeType: 'text/plain',
+);
+
 Future<void> _tapThreadMenu(WidgetTester tester, String action) async {
   await tester.tap(find.byTooltip('Thread actions').last);
   await tester.pumpAndSettle();
@@ -448,6 +756,13 @@ final class _Server {
   final sshCommands = <String>[];
   final historyRequests = <(String, String?)>[];
   final history = Completer<Map<String, Object?>>();
+  Future<LocalAttachment?> Function({required bool image})? picker;
+  Future<void>? uploadGate;
+  final readPaths = <String>[];
+  final uploadedBytes = <List<int>>[];
+  final downloads = <DownloadEntry>[];
+  final openedDownloads = <DownloadEntry>[];
+  Future<SavedDownload>? downloadResult;
   late _Socket socket;
   HostProfile? connectedHost;
   HostSecret? connectedSecret;
@@ -503,6 +818,38 @@ final class _Server {
       },
     ),
     webSocketOpener: (_) => socket = _Socket(),
+    uploadAttachmentFn: ({
+      required httpBaseUrl,
+      required accessToken,
+      required name,
+      required mimeType,
+      required bytes,
+      required isImage,
+      required createUploadUrl,
+      deleteAttachment,
+    }) async {
+      uploadedBytes.add(bytes);
+      await uploadGate;
+      final type = isImage ? 'image' : 'file';
+      final slot = await createUploadUrl({
+        'type': type,
+        'name': name,
+        'mimeType': mimeType,
+        'sizeBytes': bytes.length,
+      });
+      return T3UploadedAttachment(
+        id: slot['attachmentId'] as String,
+        type: type,
+        name: name,
+        mimeType: mimeType,
+        sizeBytes: bytes.length,
+      );
+    },
+    downloadWorker: (entry, _, __) {
+      downloads.add(entry);
+      return downloadResult!;
+    },
+    openDownloadFn: (entry) async => openedDownloads.add(entry),
     idGenerator: () => 'test-${++_ids}',
     clock: () => _now,
   );
@@ -522,6 +869,11 @@ final class _Server {
     }
     await tester.pumpWidget(T3App(
       controller: controller,
+      pickAttachment: picker,
+      readAttachmentBytes: (path) async {
+        readPaths.add(path);
+        return [1, 2, 3, 4];
+      },
       openWebUi: (uri) async {
         openedUris.add(uri);
         return webUiOpens;
@@ -544,6 +896,7 @@ final class _Server {
     WidgetTester tester, {
     bool hasHistory = false,
     bool activeRun = false,
+    bool queuedRun = false,
     List<Map<String, Object?>> items = const [],
     List<Map<String, Object?>> requests = const [],
   }) async {
@@ -552,6 +905,7 @@ final class _Server {
       _threadSnapshot(
         hasHistory: hasHistory,
         activeRun: activeRun,
+        queuedRun: queuedRun,
         items: items,
         requests: requests,
       ),
@@ -626,10 +980,38 @@ final class _Ssh extends Fake implements SSHClient {
   }
 }
 
+final class _ForwardListener extends Stream<Socket> implements ServerSocket {
+  final _clients = StreamController<Socket>();
+
+  @override
+  InternetAddress get address => InternetAddress.loopbackIPv4;
+
+  @override
+  int get port => 43123;
+
+  @override
+  StreamSubscription<Socket> listen(
+    void Function(Socket)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) =>
+      _clients.stream.listen(onData,
+          onError: onError, onDone: onDone, cancelOnError: cancelOnError);
+
+  @override
+  Future<ServerSocket> close() async {
+    await _clients.close();
+    return this;
+  }
+}
+
 final class _Socket extends Fake implements WebSocketChannel {
   final _incoming = StreamController<String>();
   final _sent = <Map<String, Object?>>[];
   String? nextDispatchError;
+  int _attachmentIds = 0;
+  final deletedAttachments = <String>[];
 
   @override
   final Future<void> ready = Future.value();
@@ -666,10 +1048,21 @@ final class _Socket extends Fake implements WebSocketChannel {
     final frame = jsonDecode(data) as Map<String, Object?>;
     _sent.add(frame);
     final tag = frame['tag'];
+    if (tag == _deleteAttachment) {
+      deletedAttachments
+          .add(payload(_deleteAttachment)['attachmentId'] as String);
+      _receive({
+        '_tag': 'Exit',
+        'requestId': frame['id'],
+        'exit': {'_tag': 'Success'},
+      });
+      return;
+    }
     final result = switch (tag) {
       'server.getConfig' => _config,
       _dispatchCommand => {'sequence': 13},
       _forceStopThread => {'stopped': true},
+      _mintAttachment => {'attachmentId': 'attachment-${++_attachmentIds}'},
       _ => null,
     };
     if (result == null) return;
@@ -786,6 +1179,7 @@ Map<String, Object?> _threadSnapshot({
   String title = 'Codex thread',
   bool hasHistory = false,
   bool activeRun = false,
+  bool queuedRun = false,
   List<Map<String, Object?>> items = const [],
   List<Map<String, Object?>> requests = const [],
 }) =>
@@ -809,9 +1203,34 @@ Map<String, Object?> _threadSnapshot({
               'startedAt': timestamp,
               'completedAt': null,
             },
+          if (queuedRun)
+            {
+              'id': 'run-queued',
+              'threadId': id,
+              'ordinal': 2,
+              'providerInstanceId': 'codex',
+              'modelSelection': _codex,
+              'status': 'queued',
+              'requestedAt': timestamp,
+              'startedAt': null,
+              'completedAt': null,
+              'queueHeld': true,
+              'queuePosition': 1,
+            },
         ],
         'runtimeRequests': requests,
-        'turnItems': items,
+        'turnItems': [
+          ...items,
+          if (queuedRun)
+            {
+              ...turnItem('user_message', id: 'queued-prompt', ordinal: 2),
+              'runId': 'run-queued',
+              'messageId': 'queued-message',
+              'text': 'Queued prompt',
+              'inputIntent': 'queued_turn',
+              'attachments': [],
+            },
+        ],
         'visibleTurnItems': items.map(_visible).toList(),
         'messages': [],
         'plans': [],

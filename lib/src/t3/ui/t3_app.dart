@@ -4,13 +4,22 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../ui/preview_browser.dart';
 import '../controller/t3_app_controller.dart';
 import 't3_hosts_view.dart';
+import 't3_thread_view.dart';
 import 't3_workspace_view.dart';
 
 class T3App extends StatefulWidget {
-  const T3App({this.controller, this.openWebUi, super.key});
+  const T3App({
+    this.controller,
+    this.openWebUi,
+    this.pickAttachment,
+    this.readAttachmentBytes,
+    super.key,
+  });
 
   final T3AppController? controller;
   final Future<bool> Function(Uri)? openWebUi;
+  final T3AttachmentPicker? pickAttachment;
+  final T3AttachmentReader? readAttachmentBytes;
 
   @override
   State<T3App> createState() => _T3AppState();
@@ -72,6 +81,12 @@ class _T3AppState extends State<T3App> {
     return launchUrl(uri, mode: LaunchMode.externalApplication);
   }
 
+  Future<void> _openUrl(Uri uri) async {
+    if (!await (widget.openWebUi ?? _openForwardedPage)(uri)) {
+      throw StateError('Could not open URL.');
+    }
+  }
+
   void _showError(String message) {
     _messenger.currentState?.showSnackBar(
       SnackBar(content: Text(message)),
@@ -108,6 +123,9 @@ class _T3AppState extends State<T3App> {
                 key: ObjectKey(controller),
                 controller: controller,
                 onOpenWebUi: _openWebUi,
+                onOpenUrl: _openUrl,
+                pickAttachment: widget.pickAttachment,
+                readAttachmentBytes: widget.readAttachmentBytes,
               );
             }
             return T3HostsView(
