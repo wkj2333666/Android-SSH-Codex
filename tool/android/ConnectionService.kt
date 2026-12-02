@@ -21,6 +21,12 @@ class ConnectionService : Service() {
     private var connectionEngine: io.flutter.embedding.engine.FlutterEngine? = null
     private var downloadMode = false
     private var networkBinding: ConnectionNetworkBinding? = null
+    private val notificationTitle: String
+        get() = if (packageName == "io.github.wkj2333666.android_ssh_t3") {
+            "T3 connection active"
+        } else {
+            "Codex connection active"
+        }
 
     @SuppressLint("WakelockTimeout") // Lifetime is bounded by the visible connection service.
     override fun onCreate() {
@@ -35,7 +41,7 @@ class ConnectionService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val notification = Notification.Builder(this, "ssh_connection")
             .setSmallIcon(R.drawable.ic_connection)
-            .setContentTitle("Codex connection active")
+            .setContentTitle(notificationTitle)
             .setContentText("Keeping SSH available in background. Open app to disconnect.")
             .setContentIntent(open)
             .setOngoing(true)
@@ -80,7 +86,7 @@ class ConnectionService : Service() {
     private fun buildNotification(text: String): Notification =
         Notification.Builder(this, "ssh_connection")
             .setSmallIcon(R.drawable.ic_connection)
-            .setContentTitle("Codex connection active")
+            .setContentTitle(notificationTitle)
             .setContentText(text)
             .setOngoing(true)
             .setShowWhen(false)
