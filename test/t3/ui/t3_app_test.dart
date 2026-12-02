@@ -613,12 +613,27 @@ void main() {
     expect(server.socket.commands, isEmpty);
 
     await _tap(tester, 'Create');
-    expect(server.socket.commands.single['modelSelection'], {
+    final create = server.socket.commands.single;
+    final selection = {
       ..._antigravity,
       'options': [
         {'id': 'extendedThinking', 'value': true},
       ],
-    });
+    };
+    expect(create['modelSelection'], selection);
+    final threadId = create['threadId'] as String;
+    server.socket.chunk(_subscribeThread, [
+      _threadSnapshot(
+          id: threadId, title: 'Provider options', model: selection),
+    ]);
+    await _finishAnimations(tester);
+    await tester.enterText(_hint('Message T3'), 'Message for Antigravity');
+    await _tapTooltip(tester, 'Send message');
+    final send = server.socket.commands.last;
+    expect(send['type'], 'message.dispatch');
+    expect(send['threadId'], threadId);
+    expect(send['modelSelection'], selection);
+    expect(send['dispatchMode'], {'type': 'start_immediately'});
   });
 
   _testApp('renders a streaming turn with math and loads earlier turns',
@@ -765,37 +780,59 @@ void main() {
     expect(find.text('failed').hitTestable(), findsOneWidget);
   });
 
-  _testApp('clears a sent message and preserves a rejected draft',
+  _testApp('sends with the T3 0.1.13 contract and renders the live message',
       (tester, server) async {
+    // Captured from T3 0.1.13 with the provider offline. IDs are normalized.
+    final fixture = jsonDecode(
+      File('test/t3/fixtures/message_dispatch_v0_1_13.json').readAsStringSync(),
+    ) as Map<String, Object?>;
+    final request = fixture['request'] as Map<String, Object?>;
+    final text = request['text'] as String;
     await server.mountWorkspace(tester);
-    await server.openExistingThread(tester);
+    await server.openExistingThread(tester,
+        snapshot: fixture['initialSnapshot'] as Map<String, Object?>);
+    final socket = server.socket..holdDispatch = true;
     final composer = _hint('Message T3');
-    await tester.enterText(composer, 'Hello\nfrom Android');
-    await _tapTooltip(tester, 'Send message');
-    expect(
-      server.socket.commands.single,
-      containsPair('type', 'message.dispatch'),
-    );
-    expect(
-      server.socket.commands.single['text'],
-      'Hello\nfrom Android',
-    );
-    expect(tester.widget<TextField>(composer).controller!.text, isEmpty);
+    final send = _iconButton('Send message');
+    final message = find.text(text, findRichText: true);
+    String draft() => tester.widget<TextField>(composer).controller!.text;
 
-    await tester.enterText(composer, 'Keep this draft');
-    server.socket.nextDispatchError = 'Message rejected by the server';
+    expect(tester.widget<IconButton>(send).onPressed, isNull);
+    await tester.enterText(composer, text);
     await _tapTooltip(tester, 'Send message');
-    expect(
-      tester.widget<TextField>(composer).controller!.text,
-      'Keep this draft',
-    );
+    expect(socket.commands.single['text'], text);
+    expect(draft(), text);
+    expect(tester.widget<IconButton>(send).onPressed, isNull);
+
+    socket.dispatchExit(fixture['rejectedExit'] as Map<String, Object?>);
+    await _finishAnimations(tester);
+    expect(draft(), text);
+    expect(socket.commands, hasLength(1));
     expect(
       find.descendant(
         of: find.byType(SnackBar),
-        matching: find.textContaining('Message rejected by the server'),
+        matching: find.textContaining('at ["dispatchMode"]'),
       ),
       findsOneWidget,
     );
+    expect(server.controller.isConnected, isTrue);
+
+    ScaffoldMessenger.of(tester.element(composer)).hideCurrentSnackBar();
+    await _finishAnimations(tester);
+    await _tapTooltip(tester, 'Send message');
+    expect(socket.commands, hasLength(2));
+    expect(socket.commands.last, request);
+    socket.dispatchExit(fixture['acceptedExit'] as Map<String, Object?>);
+    await _finishAnimations(tester);
+    expect(draft(), isEmpty);
+    expect(message, findsNothing);
+
+    socket.chunk(_subscribeThread,
+        (fixture['liveEvents'] as List).cast<Map<String, Object?>>());
+    await _finishAnimations(tester);
+    expect(message.hitTestable(), findsOneWidget);
+    expect(find.textContaining('Failed to open codex provider session'),
+        findsOneWidget);
     expect(server.controller.isConnected, isTrue);
   });
 
@@ -1333,6 +1370,7 @@ final class _Server {
 
   Future<void> openExistingThread(
     WidgetTester tester, {
+    Map<String, Object?>? snapshot,
     bool hasHistory = false,
     bool activeRun = false,
     bool queuedRun = false,
@@ -1341,13 +1379,14 @@ final class _Server {
   }) async {
     await _tap(tester, 'Codex thread');
     socket.chunk(_subscribeThread, [
-      _threadSnapshot(
-        hasHistory: hasHistory,
-        activeRun: activeRun,
-        queuedRun: queuedRun,
-        items: items,
-        requests: requests,
-      ),
+      snapshot ??
+          _threadSnapshot(
+            hasHistory: hasHistory,
+            activeRun: activeRun,
+            queuedRun: queuedRun,
+            items: items,
+            requests: requests,
+          ),
     ]);
     await _finishAnimations(tester);
   }
@@ -1451,6 +1490,7 @@ final class _Socket extends Fake implements WebSocketChannel {
   final Map<String, Object?> config;
   final _incoming = StreamController<String>();
   final _sent = <Map<String, Object?>>[];
+  bool holdDispatch = false;
   String? nextDispatchError;
   int _attachmentIds = 0;
   final deletedAttachments = <String>[];
@@ -1484,12 +1524,19 @@ final class _Socket extends Fake implements WebSocketChannel {
         'values': items,
       });
 
+  void dispatchExit(Map<String, Object?> exit) => _receive({
+        '_tag': 'Exit',
+        'requestId': _request(_dispatchCommand)['id'],
+        'exit': exit,
+      });
+
   Future<void> drop() => _incoming.close();
 
   void write(String data) {
     final frame = jsonDecode(data) as Map<String, Object?>;
     _sent.add(frame);
     final tag = frame['tag'];
+    if (tag == _dispatchCommand && holdDispatch) return;
     if (tag == _deleteAttachment) {
       deletedAttachments
           .add(payload(_deleteAttachment)['attachmentId'] as String);
@@ -1649,6 +1696,7 @@ final _shellSnapshot = <String, Object?>{
 Map<String, Object?> _threadSnapshot({
   String id = 'thread-1',
   String title = 'Codex thread',
+  Map<String, Object?> model = _codex,
   bool hasHistory = false,
   bool activeRun = false,
   bool queuedRun = false,
@@ -1661,7 +1709,11 @@ Map<String, Object?> _threadSnapshot({
       'hasMoreHistory': hasHistory,
       'historyCursor': hasHistory ? 'earlier/1' : null,
       'projection': {
-        'thread': {...appThread(id, title: title), 'modelSelection': _codex},
+        'thread': {
+          ...appThread(id, title: title),
+          'providerInstanceId': model['instanceId'],
+          'modelSelection': model,
+        },
         'runs': [
           if (activeRun)
             {

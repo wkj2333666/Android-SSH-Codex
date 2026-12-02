@@ -339,7 +339,6 @@ void main() {
         messageId: 'message-1',
         text: 'Hello',
         modelSelection: selection,
-        createdAt: createdAt,
       ),
       {
         ...envelope('message.dispatch', 'send'),
@@ -349,7 +348,8 @@ void main() {
         'text': 'Hello',
         'attachments': [],
         'modelSelection': modelSelection,
-        'createdAt': timestamp,
+        'dispatchMode': {'type': 'start_immediately'},
+        'deliveryIntent': 'auto',
       },
     );
     expect(

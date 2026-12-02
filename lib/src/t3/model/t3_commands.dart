@@ -36,7 +36,6 @@ abstract final class T3Commands {
     required String text,
     List<Map<String, Object?>> attachments = const [],
     required T3ModelSelection modelSelection,
-    required DateTime createdAt,
   }) =>
       {
         ..._command('message.dispatch', commandId, threadId),
@@ -46,7 +45,9 @@ abstract final class T3Commands {
         'text': text,
         'attachments': attachments,
         'modelSelection': modelSelection.toJson(),
-        'createdAt': createdAt.toUtc().toIso8601String(),
+        'dispatchMode': {'type': 'start_immediately'},
+        // Let the server resolve sends against its current active run.
+        'deliveryIntent': 'auto',
       };
 
   static Map<String, Object?> interruptRun({

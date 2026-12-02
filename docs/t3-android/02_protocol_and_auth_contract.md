@@ -273,7 +273,8 @@ Every command sent via `orchestration.dispatchCommand` carries a client-generate
      "text": "Hello",
      "attachments": [],
      "modelSelection": { "instanceId": "...", "model": "...", "options": [...] },
-     "createdAt": "2026-12-02T07:45:00.000Z"
+     "dispatchMode": { "type": "start_immediately" },
+     "deliveryIntent": "auto"
    }
    ```
 3. **`run.interrupt`**:

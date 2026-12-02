@@ -788,7 +788,8 @@ void main() {
       'text': 'Hello',
       'attachments': [],
       'modelSelection': modelSelection,
-      'createdAt': timestamp,
+      'dispatchMode': {'type': 'start_immediately'},
+      'deliveryIntent': 'auto',
     });
     expect(commands[2]['runId'], 'run-1');
     expect(commands[3]['decision'], 'acceptForSession');
