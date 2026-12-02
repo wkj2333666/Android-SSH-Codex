@@ -77,7 +77,9 @@ final class T3Run {
     required this.status,
     required this.providerInstanceId,
     required this.modelSelection,
+    this.userMessageId,
     this.queuePosition,
+    this.queueHeld = false,
     required this.requestedAt,
     this.startedAt,
     this.completedAt,
@@ -98,7 +100,9 @@ final class T3Run {
       providerInstanceId: wire.id('providerInstanceId'),
       modelSelection:
           T3ModelSelection.fromJson(wire.object('modelSelection').json),
+      userMessageId: wire.nullable<String>('userMessageId', optional: true),
       queuePosition: queuePosition,
+      queueHeld: wire.optional<bool>('queueHeld') ?? false,
       requestedAt: wire.date('requestedAt'),
       startedAt: wire.nullableDate('startedAt'),
       completedAt: wire.nullableDate('completedAt'),
@@ -111,7 +115,9 @@ final class T3Run {
   final T3RunStatus status;
   final String providerInstanceId;
   final T3ModelSelection modelSelection;
+  final String? userMessageId;
   final int? queuePosition;
+  final bool queueHeld;
   final DateTime requestedAt;
   final DateTime? startedAt;
   final DateTime? completedAt;
