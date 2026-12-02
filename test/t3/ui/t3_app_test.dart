@@ -13,6 +13,7 @@ import 'package:android_ssh_codex/src/t3/transport/t3_attachment_uploader.dart';
 import 'package:android_ssh_codex/src/t3/transport/t3_http_auth_client.dart';
 import 'package:android_ssh_codex/src/t3/ui/t3_app.dart';
 import 'package:android_ssh_codex/src/t3/ui/t3_thread_view.dart';
+import 'package:android_ssh_codex/src/t3/ui/t3_workspace_view.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_attachment_strip.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_downloads_sheet.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_model_picker_sheet.dart';
@@ -42,6 +43,119 @@ const _codex = {'instanceId': 'codex', 'model': 'gpt-6.2-sol'};
 const _antigravity = {'instanceId': 'antigravity', 'model': 'gemini-pro'};
 
 void main() {
+  _testApp('navigates between hosts and threads on a phone',
+      (tester, server) async {
+    final navigation = find.byType(NavigationBar);
+    await server.mount(tester);
+    expect(find.byType(Scaffold), findsOneWidget);
+    expect(find.text('Remote T3'), findsOneWidget);
+    expect(tester.getSize(navigation).height, 56);
+    expect(tester.widget<NavigationBar>(navigation).selectedIndex, 0);
+    expect(tester.widget<IconButton>(_shellAction('Port forwards')).onPressed,
+        isNull);
+    expect(tester.widget<IconButton>(_shellAction('Open T3 Web UI')).onPressed,
+        isNull);
+
+    await _tapFinder(
+        tester, find.widgetWithText(NavigationDestination, 'Threads'));
+    expect(tester.widget<NavigationBar>(navigation).selectedIndex, 1);
+    expect(
+        find.text('Connect an SSH host to load T3 threads.'), findsOneWidget);
+    await _tapFinder(
+        tester, find.widgetWithText(NavigationDestination, 'Hosts'));
+    await server.connectWorkspace(tester);
+    expect(tester.widget<NavigationBar>(navigation).selectedIndex, 1);
+    expect(find.text('Workspace'), findsOneWidget);
+
+    await _tapFinder(
+        tester, find.widgetWithText(NavigationDestination, 'Hosts'));
+    expect(find.widgetWithText(CircleAvatar, 'B'), findsOneWidget);
+    expect(find.text('Connected'), findsOneWidget);
+    expect(server.controller.isConnected, isTrue);
+    await _tapFinder(
+        tester, find.widgetWithText(NavigationDestination, 'Threads'));
+
+    await server.openExistingThread(tester);
+    expect(navigation, findsNothing);
+    expect(find.byType(AppBar), findsOneWidget);
+    await _tapTooltip(tester, 'Back to threads');
+    expect(server.controller.activeThreadId, isNull);
+    expect(tester.widget<NavigationBar>(navigation).selectedIndex, 1);
+  });
+
+  _testApp('uses the desktop rail and split view at 800 pixels',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    await tester.pumpWidget(const SizedBox.shrink());
+    tester.view.physicalSize = const Size(800, 800);
+    await server.mount(tester, withHost: false);
+
+    final rail = find.byKey(const Key('compact-navigation'));
+    expect(tester.getSize(rail).width, 72);
+    expect(find.byType(AppBar), findsNothing);
+    expect(find.byType(NavigationBar), findsNothing);
+    expect(find.byTooltip('Remote T3'), findsOneWidget);
+    expect(
+        tester.widget<IconButton>(_iconButton('Threads')).isSelected, isTrue);
+    expect(find.text('Select a thread'), findsOneWidget);
+    final pane = find.ancestor(
+      of: _modeTab('Projects'),
+      matching: find.byWidgetPredicate(
+          (widget) => widget is SizedBox && widget.width == 360),
+    );
+    expect(tester.getSize(pane).width, 360);
+
+    await server.openExistingThread(tester);
+    final detail = find.byType(T3ThreadView);
+    expect(tester.getTopLeft(detail).dx, tester.getTopRight(pane).dx + 1);
+    expect(find.text('Select a thread'), findsNothing);
+    expect(find.byTooltip('Back to threads'), findsNothing);
+    await _tapTooltip(tester, 'Hosts');
+    expect(find.text('SSH hosts'), findsOneWidget);
+    await _tapTooltip(tester, 'Threads');
+    expect(detail, findsOneWidget);
+  });
+
+  _testApp('filters project and recent threads and creates in a chosen project',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    final search = _hint('Search threads');
+    expect(_modeTab('Projects'), findsOneWidget);
+    expect(find.text('/workspace/project-1'), findsOneWidget);
+    for (final query in [
+      'antigravity thread',
+      'GEMINI-PRO',
+      'feature/layout'
+    ]) {
+      await tester.enterText(search, query);
+      await tester.pump();
+      expect(find.text('Antigravity thread'), findsOneWidget);
+      expect(find.text('Codex thread'), findsNothing);
+    }
+    await tester.enterText(search, 'does not match');
+    await tester.pump();
+    expect(find.text('No matching threads'), findsOneWidget);
+
+    await tester.enterText(search, ' App Project ');
+    await _tapFinder(tester, _modeTab('Threads'));
+    expect(find.byType(DropdownButtonFormField<String>), findsNothing);
+    expect(find.text('Recent threads'), findsOneWidget);
+    expect(find.text('Newest activity first'), findsOneWidget);
+    expect(find.widgetWithText(ListTile, 'App project'), findsNWidgets(2));
+    await tester.enterText(search, 'antigravity');
+    await tester.pump();
+    expect(find.text('Antigravity thread'), findsOneWidget);
+    expect(find.text('Codex thread'), findsNothing);
+
+    await _tapTooltip(tester, 'New thread');
+    await _tapFinder(tester, find.byType(DropdownButtonFormField<String>));
+    await _tap(tester, 'Other project');
+    await tester.enterText(_field('Title'), 'Another project thread');
+    await _tap(tester, 'Create');
+    expect(
+        server.socket.commands.single, containsPair('projectId', 'project-2'));
+  });
+
   _testApp('steers, edits, cancels and resumes from the thread queue panel',
       (tester, server) async {
     await server.mountWorkspace(tester);
@@ -94,22 +208,19 @@ void main() {
     server.uploadGate = firstUpload.future;
     await server.mountWorkspace(tester);
     await server.openExistingThread(tester);
-    final field = _field('Message');
-    final send = find.ancestor(
-      of: find.text('Send'),
-      matching: find.bySubtype<FilledButton>(),
-    );
+    final field = _hint('Message T3');
+    final send = _iconButton('Send message');
     await tester.enterText(field, 'Summarize this report');
 
     await _chooseAttachment(tester, 'Attach file');
     expect(
         _attachments(tester).single.status, T3DraftAttachmentStatus.uploading);
-    expect(tester.widget<FilledButton>(send).onPressed, isNull);
+    expect(tester.widget<IconButton>(send).onPressed, isNull);
     firstUpload.completeError(StateError('Upload retry needed'));
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
     expect(_attachments(tester).single.status, T3DraftAttachmentStatus.failed);
     expect(find.byTooltip('Retry report.txt'), findsOneWidget);
-    expect(tester.widget<FilledButton>(send).onPressed, isNull);
+    expect(tester.widget<IconButton>(send).onPressed, isNull);
 
     server.uploadGate = null;
     await _tapTooltip(tester, 'Retry report.txt');
@@ -128,7 +239,7 @@ void main() {
     });
 
     server.socket.nextDispatchError = 'Attachment message rejected';
-    await _tap(tester, 'Send');
+    await _tapTooltip(tester, 'Send message');
     expect(find.textContaining('Attachment message rejected'), findsOneWidget);
     expect(tester.widget<TextField>(field).controller!.text,
         'Summarize this report');
@@ -137,8 +248,8 @@ void main() {
     expect(server.controller.isConnected, isTrue);
 
     await tester.pump(const Duration(seconds: 4));
-    await tester.pumpAndSettle();
-    await _tap(tester, 'Send');
+    await _finishAnimations(tester);
+    await _tapTooltip(tester, 'Send message');
     expect(find.byType(T3AttachmentStrip), findsNothing);
     expect(tester.widget<TextField>(field).controller!.text, isEmpty);
     expect(server.socket.commands, hasLength(2));
@@ -169,7 +280,7 @@ void main() {
     await server.openExistingThread(tester);
 
     await _chooseAttachment(tester, 'Attach image');
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
     expect(_attachments(tester).single.uploaded?.type, 'image');
     final removed = _attachments(tester).single.uploaded!.id;
     await _tapTooltip(tester, 'Remove diagram.png');
@@ -177,18 +288,18 @@ void main() {
     expect(server.socket.deletedAttachments, [removed]);
 
     await _chooseAttachment(tester, 'Attach image');
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
     final sent = _attachments(tester).single.uploaded!;
-    await _tap(tester, 'Send');
+    await _tapTooltip(tester, 'Send message');
     expect(server.socket.commands.single, containsPair('text', ''));
     expect(server.socket.commands.single,
         containsPair('attachments', [sent.toChatAttachmentJson()]));
     expect(server.socket.deletedAttachments, [removed]);
 
     await _chooseAttachment(tester, 'Attach image');
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
     final abandoned = _attachments(tester).single.uploaded!.id;
-    await _tapTooltip(tester, 'Back');
+    await _tapTooltip(tester, 'Back to threads');
     expect(find.byType(T3ThreadView), findsNothing);
     expect(server.socket.deletedAttachments, [removed, abandoned]);
   });
@@ -199,7 +310,7 @@ void main() {
     await _tapTooltip(tester, 'Port forwards');
     expect(find.byType(T3PortForwardsSheet), findsOneWidget);
     await tester.binding.handlePopRoute();
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
     await _tapTooltip(tester, 'Downloads');
     expect(find.byType(T3DownloadsSheet), findsOneWidget);
     expect(find.text('No downloads yet'), findsOneWidget);
@@ -212,7 +323,7 @@ void main() {
       _assistant('dev', 1, '[Open app](http://localhost:3000/app?q=1#view)'),
     ]);
     await _tapMarkdownLink(tester, 'Open app');
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
     expect(find.text('Forward remote port?'), findsOneWidget);
     expect(server.controller.portForwards.rules, isEmpty);
     await _tap(tester, 'Cancel');
@@ -223,7 +334,7 @@ void main() {
     await IOOverrides.runZoned(
       () async {
         await _tapMarkdownLink(tester, 'Open app');
-        await tester.pumpAndSettle();
+        await _finishAnimations(tester);
         expect(find.text('Forward remote port?'), findsOneWidget);
         await _tap(tester, 'Forward and open');
       },
@@ -243,13 +354,13 @@ void main() {
 
     server.webUiOpens = false;
     await _tapMarkdownLink(tester, 'Open app');
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
     expect(find.text('Forward remote port?'), findsNothing);
     expect(server.openedUris, [forwarded, forwarded]);
     expect(manager.rules.single.id, rule.id);
     expect(find.textContaining('Could not open URL.'), findsOneWidget);
 
-    await _tapTooltip(tester, 'Back');
+    await _tapTooltip(tester, 'Back to threads');
     final badge = tester.widget<Badge>(find.descendant(
       of: find.byTooltip('Port forwards'),
       matching: find.byType(Badge),
@@ -271,25 +382,28 @@ void main() {
     final workerResult = Completer<SavedDownload>();
     server.downloadResult = workerResult.future;
     await server.mountWorkspace(tester);
+    await _tapFinder(tester, find.byType(DropdownButtonFormField<String>));
+    await _tap(tester, 'Other project');
+    await _tapFinder(tester, _modeTab('Threads'));
     await server.openExistingThread(tester, items: [
       _assistant('report', 1, '[Remote report](reports/latest%20build.txt)'),
     ]);
     await _tapMarkdownLink(tester, 'Remote report');
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
     expect(find.text('Download remote file?'), findsOneWidget);
     expect(server.controller.downloadQueue.entries, isEmpty);
     await _tap(tester, 'Cancel');
     expect(server.downloads, isEmpty);
 
     await _tapMarkdownLink(tester, 'Remote report');
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
     await _tap(tester, 'Download');
     final entry = server.controller.downloadQueue.entries.single;
     expect(server.downloads, [same(entry)]);
     expect(entry.path, '/workspace/project-1/reports/latest build.txt');
     expect(entry.hostId, 'host-1');
     expect(entry.state, DownloadState.transferring);
-    await _tapTooltip(tester, 'Back');
+    await _tapTooltip(tester, 'Back to threads');
     final badge = tester.widget<Badge>(find.descendant(
       of: find.byTooltip('Downloads'),
       matching: find.byType(Badge),
@@ -298,7 +412,7 @@ void main() {
     expect((badge.label as Text).data, '1');
     workerResult.complete(
         (name: 'latest build.txt', uri: 'content://downloads/report'));
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
     await _tapTooltip(tester, 'Downloads');
     expect(find.text('latest build.txt'), findsOneWidget);
     await _tap(tester, 'Open');
@@ -309,7 +423,7 @@ void main() {
       (tester, server) async {
     server.requiresHostKey = true;
     await server.mount(tester, withHost: false);
-    expect(find.text('No saved SSH hosts'), findsOneWidget);
+    expect(find.text('Connect your first SSH host'), findsOneWidget);
     await _tap(tester, 'Add host');
     await tester.enterText(_field('Name'), 'Build machine');
     await tester.enterText(_field('Host name or IP'), 'builder.invalid');
@@ -335,7 +449,7 @@ void main() {
     expect(server.hostKeyAccepted, isTrue);
     expect(server.connectedHost?.hostName, 'builder.invalid');
     expect(server.connectedSecret?.password, 'test-password');
-    expect(find.text('Open T3 Web UI'), findsOneWidget);
+    expect(_shellAction('Open T3 Web UI'), findsOneWidget);
   });
 
   _testApp('offers an explicit remote start after discovery fails',
@@ -349,15 +463,15 @@ void main() {
     await _tap(tester, 'Start remote T3 server');
     expect(server.starts, 1);
     expect(server.controller.isConnected, isTrue);
-    expect(find.text('Open T3 Web UI'), findsOneWidget);
+    expect(_shellAction('Open T3 Web UI'), findsOneWidget);
   });
 
   _testApp('lists projects and provider badges and opens both Web UI paths',
       (tester, server) async {
     await server.mountWorkspace(tester);
-    expect(find.text('Build environment'), findsOneWidget);
-    expect(find.text('0.1.13'), findsOneWidget);
-    expect(find.text('App project'), findsOneWidget);
+    expect(find.text('Connected · Build environment'), findsOneWidget);
+    expect(find.byTooltip('T3 0.1.13'), findsOneWidget);
+    expect(find.widgetWithText(ListTile, 'App project'), findsOneWidget);
     expect(find.text('Codex thread'), findsOneWidget);
     expect(find.text('Antigravity thread'), findsOneWidget);
     expect(find.byType(T3ProviderBadge), findsNWidgets(2));
@@ -366,11 +480,17 @@ void main() {
     expect(find.byTooltip('Active run'), findsOneWidget);
     expect(find.byTooltip('1 pending request'), findsOneWidget);
     expect(find.byTooltip('Pinned'), findsOneWidget);
-    await _tap(tester, 'Open T3 Web UI');
+    await _tapFinder(
+      tester,
+      find.descendant(
+        of: find.byType(T3WorkspaceView),
+        matching: _iconButton('Open T3 Web UI'),
+      ),
+    );
 
     await server.openExistingThread(tester);
     expect(find.byType(T3ThreadView), findsOneWidget);
-    expect(find.text('Open T3 Web UI'), findsNothing);
+    expect(find.byTooltip('Open T3 Web UI'), findsOneWidget);
     await _tapThreadMenu(tester, 'Open in T3 Web UI');
     expect(server.openedUris, [
       Uri.parse('http://127.0.0.1:32000/'),
@@ -378,16 +498,16 @@ void main() {
     ]);
 
     await tester.binding.handlePopRoute();
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
     expect(find.byType(T3ThreadView), findsNothing);
-    expect(find.text('App project'), findsOneWidget);
-    await _tap(tester, 'App project');
+    expect(find.widgetWithText(ListTile, 'App project'), findsOneWidget);
+    await _tapFinder(tester, find.byType(DropdownButtonFormField<String>));
     await _tap(tester, 'Other project');
     expect(find.text('No threads in this project'), findsOneWidget);
     expect(find.text('Codex thread'), findsNothing);
 
     server.webUiOpens = false;
-    await _tap(tester, 'Open T3 Web UI');
+    await _tapFinder(tester, _shellAction('Open T3 Web UI'));
     expect(find.widgetWithText(SnackBar, 'Could not open T3 Web UI.'),
         findsOneWidget);
   });
@@ -395,10 +515,8 @@ void main() {
   _testApp(
       'selects a new thread with the project model and supports split view',
       (tester, server) async {
-    await tester.binding.setSurfaceSize(const Size(390, 800));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
     await server.mountWorkspace(tester);
-    await _tap(tester, 'New thread');
+    await _tapTooltip(tester, 'New thread');
     await tester.enterText(_field('Title'), 'Build a widget');
     await _tap(tester, 'Model · gpt-6.2-sol');
     expect(find.byType(T3ModelPickerSheet), findsOneWidget);
@@ -415,18 +533,21 @@ void main() {
       _subscribeThread,
       [_threadSnapshot(id: id, title: 'Build a widget')],
     );
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
 
     expect(find.byType(T3ThreadView), findsOneWidget);
     expect(find.text('Build a widget'), findsOneWidget);
-    expect(find.byType(BackButton), findsOneWidget);
-    expect(find.text('Open T3 Web UI'), findsNothing);
-    await tester.binding.setSurfaceSize(const Size(840, 800));
-    await tester.pumpAndSettle();
+    expect(find.byTooltip('Back to threads'), findsOneWidget);
+    expect(find.byTooltip('Open T3 Web UI'), findsOneWidget);
+    await tester.enterText(_hint('Message T3'), 'Draft across resize');
+    tester.view.physicalSize = const Size(800, 800);
+    await _finishAnimations(tester);
     expect(find.text('Build a widget'), findsOneWidget);
-    expect(find.text('App project'), findsOneWidget);
-    expect(find.text('Open T3 Web UI'), findsOneWidget);
-    expect(find.byType(BackButton), findsNothing);
+    expect(find.widgetWithText(ListTile, 'App project'), findsOneWidget);
+    expect(find.byTooltip('Open T3 Web UI'), findsNWidgets(2));
+    expect(find.byTooltip('Back to threads'), findsNothing);
+    expect(tester.widget<TextField>(_hint('Message T3')).controller!.text,
+        'Draft across resize');
   });
 
   _testApp('renders a streaming turn with math and loads earlier turns',
@@ -473,7 +594,7 @@ void main() {
       _turnUpdate(_assistant('latest', 2, r'Energy is $E=mc^2$.'),
           sequence: 13),
     ]);
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
     final earlier = find.byKey(const ValueKey('earlier'));
     final latest = find.byKey(const ValueKey('latest'));
     expect(find.byType(T3TurnItemTile), findsNWidgets(2));
@@ -487,9 +608,9 @@ void main() {
       (tester, server) async {
     await server.mountWorkspace(tester);
     await server.openExistingThread(tester);
-    final composer = _field('Message');
+    final composer = _hint('Message T3');
     await tester.enterText(composer, 'Hello\nfrom Android');
-    await _tap(tester, 'Send');
+    await _tapTooltip(tester, 'Send message');
     expect(
       server.socket.commands.single,
       containsPair('type', 'message.dispatch'),
@@ -502,7 +623,7 @@ void main() {
 
     await tester.enterText(composer, 'Keep this draft');
     server.socket.nextDispatchError = 'Message rejected by the server';
-    await _tap(tester, 'Send');
+    await _tapTooltip(tester, 'Send message');
     expect(
       tester.widget<TextField>(composer).controller!.text,
       'Keep this draft',
@@ -521,7 +642,7 @@ void main() {
       (tester, server) async {
     await server.mountWorkspace(tester);
     await server.openExistingThread(tester, activeRun: true);
-    await _tap(tester, 'Stop');
+    await _tapTooltip(tester, 'Interrupt turn');
     expect(
         server.socket.commands.single, containsPair('type', 'run.interrupt'));
     expect(server.socket.commands.single, containsPair('runId', 'run-1'));
@@ -598,15 +719,15 @@ void main() {
       (tester, server) async {
     await server.mountWorkspace(tester);
     await server.openExistingThread(tester);
-    await _tap(tester, 'gpt-6.2-sol · approval-required · default');
+    await _tapThreadMenu(tester, 'Model & mode');
     await _tap(tester, 'Apply');
     expect(server.socket.commands, isEmpty);
     await _tap(tester, 'gpt-6.2-sol · approval-required · default');
     await tester.tap(find.byType(DropdownButtonFormField<String>).first);
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
     await _tap(tester, 'Antigravity');
     await tester.tap(find.byType(DropdownButtonFormField<T3RuntimeMode>));
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
     await _tap(tester, 'Auto-accept edits');
     await _tap(tester, 'Plan mode');
     await _tap(tester, 'Apply');
@@ -629,7 +750,7 @@ void main() {
     await _tap(tester, 'Save');
     await _tapThreadMenu(tester, 'Pin');
     await tester.tap(find.byTooltip('Thread actions').first);
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
     await _tap(tester, 'Unpin');
     await _tapThreadMenu(tester, 'Archive');
     final commands = server.socket.commands;
@@ -648,15 +769,15 @@ void main() {
       (tester, server) async {
     await server.mountWorkspace(tester);
     await server.openExistingThread(tester);
-    await tester.enterText(_field('Message'), 'Unsent draft');
+    await tester.enterText(_hint('Message T3'), 'Unsent draft');
     unawaited(server.socket.drop());
     await tester.pump();
     expect(find.text('Reconnecting to T3…'), findsOneWidget);
     expect(find.byType(T3ThreadView), findsOneWidget);
-    expect(tester.widget<TextField>(_field('Message')).controller!.text,
+    expect(tester.widget<TextField>(_hint('Message T3')).controller!.text,
         'Unsent draft');
     expect(
-      tester.widget<FilledButton>(_button<FilledButton>('Send')).onPressed,
+      tester.widget<IconButton>(_iconButton('Send message')).onPressed,
       isNull,
     );
 
@@ -665,7 +786,7 @@ void main() {
     expect(find.text('Reconnecting to T3…'), findsNothing);
     expect(find.byType(T3ThreadView), findsOneWidget);
     expect(server.socket.payload(_subscribeThread)['afterSequence'], 11);
-    expect(tester.widget<TextField>(_field('Message')).controller!.text,
+    expect(tester.widget<TextField>(_hint('Message T3')).controller!.text,
         'Unsent draft');
   });
 }
@@ -680,17 +801,44 @@ Finder _button<T extends ButtonStyleButton>(String label) => find.ancestor(
       matching: find.byWidgetPredicate((widget) => widget is T),
     );
 
-Future<void> _tap(WidgetTester tester, String label) async {
+Finder _hint(String hint) => find.byWidgetPredicate(
+      (widget) => widget is TextField && widget.decoration?.hintText == hint,
+      description: 'field with hint "$hint"',
+    );
+
+Finder _shellAction(String tooltip) => find.descendant(
+      of: find.byType(AppBar),
+      matching: _iconButton(tooltip),
+    );
+
+Finder _iconButton(String tooltip) => find.byWidgetPredicate(
+      (widget) => widget is IconButton && widget.tooltip == tooltip,
+      description: 'icon button labeled "$tooltip"',
+    );
+
+Finder _modeTab(String label) => find.descendant(
+      of: find.byWidgetPredicate((widget) => widget is SegmentedButton),
+      matching: find.text(label),
+    );
+
+Future<void> _tap(WidgetTester tester, String label) =>
+    _tapFinder(tester, find.text(label).last);
+
+Future<void> _tapTooltip(WidgetTester tester, String tooltip) =>
+    _tapFinder(tester, find.byTooltip(tooltip));
+
+Future<void> _tapFinder(WidgetTester tester, Finder target) async {
   await tester.pump();
-  final target = find.text(label).last;
   await tester.ensureVisible(target);
   await tester.tap(target);
-  await tester.pumpAndSettle();
+  await _finishAnimations(tester);
 }
 
-Future<void> _tapTooltip(WidgetTester tester, String tooltip) async {
-  await tester.tap(find.byTooltip(tooltip));
-  await tester.pumpAndSettle();
+// Route animations finish while active thread indicators keep animating.
+Future<void> _finishAnimations(WidgetTester tester) async {
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 500));
+  await tester.pump();
 }
 
 Future<void> _tapMarkdownLink(WidgetTester tester, String label) {
@@ -725,7 +873,7 @@ const _draftFile = LocalAttachment(
 
 Future<void> _tapThreadMenu(WidgetTester tester, String action) async {
   await tester.tap(find.byTooltip('Thread actions').last);
-  await tester.pumpAndSettle();
+  await _finishAnimations(tester);
   await _tap(tester, action);
 }
 
@@ -734,6 +882,10 @@ void _testApp(
   Future<void> Function(WidgetTester, _Server) test,
 ) {
   testWidgets(name, (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
     final server = _Server();
     try {
       await test(tester, server);
@@ -879,17 +1031,21 @@ final class _Server {
         return webUiOpens;
       },
     ));
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
   }
 
   Future<void> mountWorkspace(WidgetTester tester) async {
     await mount(tester);
+    await connectWorkspace(tester);
+  }
+
+  Future<void> connectWorkspace(WidgetTester tester) async {
     await _tap(tester, 'Connect');
     socket.chunk(_subscribeShell, [
       _shellSnapshot,
       {'kind': 'synchronized'}
     ]);
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
   }
 
   Future<void> openExistingThread(
@@ -910,7 +1066,7 @@ final class _Server {
         requests: requests,
       ),
     ]);
-    await tester.pumpAndSettle();
+    await _finishAnimations(tester);
   }
 }
 
@@ -1168,7 +1324,10 @@ final _shellSnapshot = <String, Object?>{
     ],
     'threads': [
       _shellThread('thread-1', 'Codex thread', _codex, active: true),
-      _shellThread('thread-2', 'Antigravity thread', _antigravity),
+      {
+        ..._shellThread('thread-2', 'Antigravity thread', _antigravity),
+        'branch': 'feature/layout',
+      },
     ],
     'archivedThreads': [],
   },

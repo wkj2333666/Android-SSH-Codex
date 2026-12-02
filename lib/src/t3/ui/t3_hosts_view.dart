@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../diagnostics.dart';
 import '../../profiles/host_profile.dart';
 import '../../transport/ssh_connector.dart';
 import '../../ui/profile_editor.dart';
@@ -28,7 +29,7 @@ class _T3HostsViewState extends State<T3HostsView> {
       if (!mounted || draft == null) return;
       await widget.controller.saveProfile(draft.profile, draft.secret);
     } catch (error) {
-      _showError('Could not save SSH host. $error');
+      _showError('save SSH host', error);
     }
   }
 
@@ -37,8 +38,8 @@ class _T3HostsViewState extends State<T3HostsView> {
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
-          title: const Text('Delete SSH host?'),
-          content: Text('Delete ${profile.label} and its stored credentials?'),
+          title: const Text('Remove host?'),
+          content: Text('Remove ${profile.label} and its stored credentials?'),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context),
@@ -46,7 +47,7 @@ class _T3HostsViewState extends State<T3HostsView> {
             ),
             FilledButton(
               onPressed: () => Navigator.pop(context, true),
-              child: const Text('Delete'),
+              child: const Text('Remove'),
             ),
           ],
         ),
@@ -54,12 +55,14 @@ class _T3HostsViewState extends State<T3HostsView> {
       if (!mounted || confirmed != true) return;
       await widget.controller.deleteProfile(profile.id);
     } catch (error) {
-      _showError('Could not delete SSH host. $error');
+      _showError('remove SSH host', error);
     }
   }
 
-  Future<void> _connect(HostProfile profile,
-      {bool allowAutoStart = false}) async {
+  Future<void> _connect(
+    HostProfile profile, {
+    bool allowAutoStart = false,
+  }) async {
     // Automatic reconnects can prompt after the host screen has been removed.
     final navigator = Navigator.of(context);
     try {
@@ -69,7 +72,7 @@ class _T3HostsViewState extends State<T3HostsView> {
         allowAutoStart: allowAutoStart,
       );
     } catch (error) {
-      _showError('Could not connect to ${profile.label}. $error');
+      _showError('connect to SSH host', error);
     }
   }
 
@@ -108,10 +111,16 @@ class _T3HostsViewState extends State<T3HostsView> {
     return navigator.mounted && trusted == true;
   }
 
-  void _showError(String message) {
-    if (!mounted) return;
+  void _showError(String action, Object error) {
+    if (!mounted) {
+      Diagnostics.record('t3.hostActionFailed', {
+        'action': action,
+        ...Diagnostics.errorFields(error),
+      });
+      return;
+    }
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message)),
+      SnackBar(content: Text('Could not $action. $error')),
     );
   }
 
@@ -131,26 +140,69 @@ class _T3HostsViewState extends State<T3HostsView> {
   Widget build(BuildContext context) {
     final controller = widget.controller;
     final connecting = controller.phase == T3ConnectionPhase.connecting;
+    final reconnecting = controller.phase == T3ConnectionPhase.reconnecting;
     final error = controller.lastError;
     final host = controller.selectedHost;
-    final colors = Theme.of(context).colorScheme;
+    final profiles = controller.profiles;
+    final theme = Theme.of(context);
 
-    return Scaffold(
-      appBar: AppBar(title: const Text('Android SSH T3')),
-      body: SafeArea(
-        child: Align(
-          alignment: Alignment.topCenter,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 680),
-            child: ListView(
-              padding: const EdgeInsets.all(16),
+    final notices = [
+      if (connecting)
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              title: Text('Connecting to ${host!.label}'),
+              subtitle: Text(_stageLabel(controller.stage)),
+            ),
+            const LinearProgressIndicator(
+              semanticsLabel: 'Connecting to SSH host',
+            ),
+          ],
+        ),
+      if (error != null)
+        Card(
+          color: theme.colorScheme.errorContainer,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: DefaultTextStyle.merge(
+              style: TextStyle(color: theme.colorScheme.onErrorContainer),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: 8,
+                children: [
+                  Text('Connection failed · ${_stageLabel(error.stage)}'),
+                  SelectableText(error.message),
+                  if (error.canAutoStartServer && host != null)
+                    FilledButton.tonalIcon(
+                      onPressed: connecting
+                          ? null
+                          : () => _connect(host, allowAutoStart: true),
+                      icon: const Icon(Icons.play_arrow),
+                      label: const Text('Start remote T3 server'),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+    ];
+
+    return SafeArea(
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 920),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Row(
                   children: [
                     Expanded(
                       child: Text(
                         'SSH hosts',
-                        style: Theme.of(context).textTheme.titleLarge,
+                        style: theme.textTheme.headlineSmall,
                       ),
                     ),
                     FilledButton.icon(
@@ -160,97 +212,166 @@ class _T3HostsViewState extends State<T3HostsView> {
                     ),
                   ],
                 ),
-                const SizedBox(height: 12),
-                if (connecting) ...[
-                  ListTile(
-                    title: Text('Connecting to ${host!.label}'),
-                    subtitle: Text(_stageLabel(controller.stage)),
-                  ),
-                  const LinearProgressIndicator(
-                    semanticsLabel: 'Connecting to SSH host',
-                  ),
-                  const SizedBox(height: 12),
-                ],
-                if (error != null)
-                  Card(
-                    color: colors.errorContainer,
-                    child: Padding(
-                      padding: const EdgeInsets.all(16),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        spacing: 8,
-                        children: [
-                          Text(
-                            'Connection failed · ${_stageLabel(error.stage)}',
-                            style: TextStyle(color: colors.onErrorContainer),
+                const SizedBox(height: 18),
+                Expanded(
+                  child: profiles.isEmpty && notices.isEmpty
+                      ? Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.lan_outlined,
+                                size: 46,
+                                color: theme.colorScheme.primary,
+                              ),
+                              const SizedBox(height: 16),
+                              Text(
+                                'Connect your first SSH host',
+                                style: theme.textTheme.titleMedium,
+                                textAlign: TextAlign.center,
+                              ),
+                            ],
                           ),
-                          SelectableText(
-                            error.message,
-                            style: TextStyle(color: colors.onErrorContainer),
-                          ),
-                          if (error.canAutoStartServer && host != null)
-                            FilledButton.tonalIcon(
-                              onPressed: connecting
-                                  ? null
-                                  : () => _connect(host, allowAutoStart: true),
-                              icon: const Icon(Icons.play_arrow),
-                              label: const Text('Start remote T3 server'),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
-                if (controller.profiles.isEmpty)
-                  const ListTile(title: Text('No saved SSH hosts')),
-                for (final profile in controller.profiles)
-                  Card(
-                    key: ValueKey(profile.id),
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            profile.label,
-                            style: Theme.of(context).textTheme.titleMedium,
-                          ),
-                          Text(
-                              '${profile.user}@${profile.hostName}:${profile.port}'),
-                          Align(
-                            alignment: Alignment.centerRight,
-                            child: Wrap(
-                              crossAxisAlignment: WrapCrossAlignment.center,
-                              children: [
-                                IconButton(
-                                  tooltip: 'Edit host',
-                                  onPressed:
-                                      connecting ? null : () => _edit(profile),
-                                  icon: const Icon(Icons.edit_outlined),
-                                ),
-                                IconButton(
-                                  tooltip: 'Delete host',
-                                  onPressed: connecting
-                                      ? null
-                                      : () => _delete(profile),
-                                  icon: const Icon(Icons.delete_outline),
-                                ),
-                                TextButton(
-                                  onPressed: connecting
+                        )
+                      : ListView.separated(
+                          itemCount: notices.length + profiles.length,
+                          separatorBuilder: (_, __) =>
+                              const SizedBox(height: 8),
+                          itemBuilder: (context, index) {
+                            if (index < notices.length) return notices[index];
+                            final profile = profiles[index - notices.length];
+                            final selected = host?.id == profile.id;
+                            return _HostRow(
+                              key: ValueKey(profile.id),
+                              profile: profile,
+                              selected: selected,
+                              connected: selected && controller.isConnected,
+                              onConnect:
+                                  connecting || (selected && reconnecting)
                                       ? null
                                       : () => _connect(profile),
-                                  child: const Text('Connect'),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
+                              onEdit: connecting ? null : () => _edit(profile),
+                              onRemove:
+                                  connecting ? null : () => _delete(profile),
+                            );
+                          },
+                        ),
+                ),
               ],
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _HostRow extends StatelessWidget {
+  const _HostRow({
+    required this.profile,
+    required this.selected,
+    required this.connected,
+    required this.onConnect,
+    required this.onEdit,
+    required this.onRemove,
+    super.key,
+  });
+
+  final HostProfile profile;
+  final bool selected;
+  final bool connected;
+  final VoidCallback? onConnect;
+  final VoidCallback? onEdit;
+  final VoidCallback? onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final avatar = CircleAvatar(
+      child: Text(profile.label.characters.first.toUpperCase()),
+    );
+    final jump = profile.proxyJump;
+    final identity = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(profile.label, maxLines: 1, overflow: TextOverflow.ellipsis),
+        const SizedBox(height: 2),
+        Text(
+          '${profile.user}@${profile.hostName}:${profile.port}'
+          '${jump == null ? '' : ' via ${jump.hostName}'}',
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: Theme.of(context).textTheme.bodyMedium,
+        ),
+      ],
+    );
+    final actions = [
+      IconButton(
+        tooltip: 'Edit host',
+        onPressed: onEdit,
+        icon: const Icon(Icons.edit_outlined),
+      ),
+      PopupMenuButton<String>(
+        tooltip: 'Host actions',
+        enabled: onRemove != null,
+        onSelected: (_) => onRemove!(),
+        itemBuilder: (_) => const [
+          PopupMenuItem(value: 'remove', child: Text('Remove')),
+        ],
+      ),
+      const SizedBox(width: 4),
+      FilledButton.icon(
+        onPressed: connected ? null : onConnect,
+        icon: Icon(connected ? Icons.check : Icons.login, size: 18),
+        label: Text(connected ? 'Connected' : 'Connect'),
+      ),
+    ];
+
+    return Card(
+      color: selected
+          ? Theme.of(
+              context,
+            ).colorScheme.secondaryContainer.withValues(alpha: 0.45)
+          : null,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth >= 600) {
+            return ListTile(
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: 8,
+              ),
+              leading: avatar,
+              title: identity,
+              trailing: Wrap(spacing: 2, children: actions),
+            );
+          }
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 12, 10),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    avatar,
+                    const SizedBox(width: 12),
+                    Expanded(child: identity),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: Wrap(
+                    alignment: WrapAlignment.end,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: actions,
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
       ),
     );
   }
