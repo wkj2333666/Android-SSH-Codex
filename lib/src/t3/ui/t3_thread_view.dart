@@ -64,6 +64,8 @@ class _T3ThreadViewState extends State<T3ThreadView> {
   int _nextAttachment = 0;
 
   T3AppController get _controller => widget.controller;
+  bool get _canUseThreadState =>
+      _controller.isConnected && _controller.activeThreadError == null;
   T3ThreadShell? get _reportedThread {
     final projected = _controller.activeThreadState.projection?.thread;
     return projected?.id == widget.threadId
@@ -77,7 +79,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
       ];
 
   bool _canSend(String text) =>
-      _controller.isConnected &&
+      _canUseThreadState &&
       !_sending &&
       !_updatingSettings &&
       !_picking &&
@@ -429,7 +431,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
 
   Widget _tile(T3TurnItem item, Map<String, T3RuntimeRequest> requests) {
     final threadId = widget.threadId;
-    final connected = _controller.isConnected;
+    final connected = _canUseThreadState;
     final requestId = switch (item) {
       T3ApprovalRequestItem(:final requestId) ||
       T3UserInputRequestItem(:final requestId) =>
@@ -477,6 +479,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
   Widget _timeline(T3ThreadStreamState state) {
     final projection = state.projection;
     if (projection == null) {
+      if (_controller.activeThreadError != null) return const SizedBox.shrink();
       return const Center(child: Text('Loading thread…'));
     }
     final items = projection.visibleTurnItems;
@@ -520,13 +523,12 @@ class _T3ThreadViewState extends State<T3ThreadView> {
         }
         return Center(
           child: TextButton.icon(
-            onPressed:
-                !_controller.isConnected || _controller.isLoadingOlderHistory
-                    ? null
-                    : () => _perform(
-                          'load earlier turns',
-                          _controller.loadOlderHistory,
-                        ),
+            onPressed: !_canUseThreadState || _controller.isLoadingOlderHistory
+                ? null
+                : () => _perform(
+                      'load earlier turns',
+                      _controller.loadOlderHistory,
+                    ),
             icon: const Icon(Icons.history),
             label: const Text('Load earlier turns'),
           ),
@@ -670,6 +672,21 @@ class _T3ThreadViewState extends State<T3ThreadView> {
           ),
         ),
         const Divider(height: 1),
+        if (_controller.activeThreadError != null)
+          ListTile(
+            title: Text(projection == null
+                ? 'Could not load this thread'
+                : 'Thread updates stopped'),
+            trailing: TextButton(
+              onPressed: connected
+                  ? () => _perform(
+                        'reload thread',
+                        () => _controller.selectThread(threadId),
+                      )
+                  : null,
+              child: const Text('Retry'),
+            ),
+          ),
         Expanded(child: _timeline(state)),
         T3QueuePanel(
           queuedRuns: projection == null
@@ -678,7 +695,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
           activeRunningRunId:
               run?.status == T3RunStatus.queued ? null : run?.id,
           queueHeld: projection?.runs.any((run) => run.queueHeld) ?? false,
-          enabled: connected,
+          enabled: _canUseThreadState,
           onPromoteToSteer: (queuedRunId, targetRunId) =>
               _controller.promoteQueuedRunToSteer(
             threadId: threadId,

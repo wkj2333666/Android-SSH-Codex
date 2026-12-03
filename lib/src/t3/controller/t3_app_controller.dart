@@ -200,6 +200,7 @@ final class T3AppController extends ChangeNotifier {
   T3ShellState _shellState = T3ShellState();
   String? _activeThreadId;
   T3ThreadStreamState _activeThreadState = const T3ThreadStreamState();
+  Object? _activeThreadError;
   Object? _historyLoad;
   int _threadRevision = 0;
 
@@ -217,6 +218,7 @@ final class T3AppController extends ChangeNotifier {
   T3ShellState get shellState => _shellState;
   String? get activeThreadId => _activeThreadId;
   T3ThreadStreamState get activeThreadState => _activeThreadState;
+  Object? get activeThreadError => _activeThreadError;
   bool get isLoadingOlderHistory => _historyLoad != null;
   bool get isDispatchingCommand => (_session?.commandsInFlight ?? 0) > 0;
   Object? get workspaceSaveError => _workspaceSaveError;
@@ -233,7 +235,10 @@ final class T3AppController extends ChangeNotifier {
 
   T3ProjectShell? projectById(String id) => shellState.projects[id];
 
-  List<T3ThreadShell> get recentThreads => shellState.threads.values
+  Iterable<T3ThreadShell> get _listedThreads =>
+      shellState.threads.values.where((thread) => thread.isListed);
+
+  List<T3ThreadShell> get recentThreads => _listedThreads
       .where((thread) =>
           thread.archivedAt == null &&
           projectById(thread.projectId)?.archivedAt == null)
@@ -241,9 +246,7 @@ final class T3AppController extends ChangeNotifier {
     ..sort(_compareThreads);
 
   List<T3ThreadShell> threadsForProject(String projectId) =>
-      shellState.threads.values
-          .where((thread) => thread.projectId == projectId)
-          .toList()
+      _listedThreads.where((thread) => thread.projectId == projectId).toList()
         ..sort(_compareThreads);
 
   Future<void> initialize() async {
@@ -736,29 +739,44 @@ final class T3AppController extends ChangeNotifier {
   }
 
   StreamSubscription<Map<String, Object?>> _listen(
-          _T3Session session,
-          Stream<Map<String, Object?>> stream,
-          void Function(Map<String, Object?>) apply) =>
-      stream.listen(
-          (item) {
-            if (_session != session) return;
-            try {
-              apply(item);
-              _changed();
-            } catch (error) {
-              _streamFailed(session, error);
-            }
-          },
-          onError: (Object error) => _streamFailed(session, error),
-          onDone: () {
-            if (session.client?.isClosed == false) {
-              _streamFailed(session, StateError('T3 subscription ended.'));
-            }
-          });
+    _T3Session session,
+    Stream<Map<String, Object?>> stream,
+    void Function(Map<String, Object?>) apply, {
+    void Function(Object)? onFailure,
+  }) {
+    void fail(Object error) {
+      if (_session != session) return;
+      if (onFailure == null) {
+        _streamFailed(session, error);
+      } else if (session.client?.isClosed == false) {
+        // The shell subscription and RPC lifecycle handle socket shutdown.
+        onFailure(error);
+      }
+    }
+
+    return stream.listen(
+      (item) {
+        if (_session != session) return;
+        try {
+          apply(item);
+        } catch (error) {
+          fail(error);
+          return;
+        }
+        _changed();
+      },
+      onError: fail,
+      onDone: () {
+        if (session.client?.isClosed == false) {
+          fail(StateError('T3 subscription ended.'));
+        }
+      },
+    );
+  }
 
   Future<void> selectThread(String? threadId) async {
     final session = _requireConnection();
-    if (threadId == _activeThreadId) return;
+    if (threadId == _activeThreadId && _activeThreadError == null) return;
     final revision = ++_threadRevision;
     final cancellation = _resetActiveThread(threadId);
     _changed();
@@ -777,6 +795,7 @@ final class T3AppController extends ChangeNotifier {
   Future<void>? _resetActiveThread(String? threadId) {
     _activeThreadId = threadId;
     _activeThreadState = const T3ThreadStreamState();
+    _activeThreadError = null;
     _historyLoad = null;
     final session = _session;
     final cancellation = session?.thread?.cancel();
@@ -787,19 +806,42 @@ final class T3AppController extends ChangeNotifier {
   void _subscribeThread(_T3Session session) {
     final id = _activeThreadId;
     if (id == null) return;
-    final sequence = _activeThreadState.sequence;
+    final sequence =
+        _activeThreadError == null ? _activeThreadState.sequence : -1;
     session.thread = _listen(
-        session,
-        session.rpc
-            .subscribeThread(id, afterSequence: sequence < 0 ? null : sequence),
-        (item) => _activeThreadState =
-            T3ThreadReducer.apply(_activeThreadState, item));
+      session,
+      session.rpc
+          .subscribeThread(id, afterSequence: sequence < 0 ? null : sequence),
+      (item) {
+        final state = T3ThreadReducer.apply(_activeThreadState, item);
+        _activeThreadState = state;
+        _activeThreadError = null;
+      },
+      onFailure: (error) {
+        final subscription = session.thread;
+        if (subscription == null) return;
+        session.thread = null;
+        final state = _activeThreadState;
+        _activeThreadState = T3ThreadStreamState(
+          projection: state.projection,
+          sequence: state.sequence,
+          hasMoreHistory: state.hasMoreHistory,
+          historyCursor: state.historyCursor,
+        );
+        _activeThreadError = error;
+        _historyLoad = null;
+        unawaited(boundedConnectionCleanup('t3.thread', subscription.cancel));
+        _changed();
+      },
+    );
   }
 
   Future<void> loadOlderHistory() async {
     final session = _requireConnection();
     final cursor = activeThreadState.historyCursor;
-    if (_historyLoad != null || cursor == null) return;
+    if (_activeThreadError != null || _historyLoad != null || cursor == null) {
+      return;
+    }
     final threadId = activeThreadId!;
     final load = _historyLoad = Object();
     _changed();
@@ -1089,6 +1131,7 @@ final class T3AppController extends ChangeNotifier {
     _shellState = T3ShellState();
     _activeThreadId = null;
     _activeThreadState = const T3ThreadStreamState();
+    _activeThreadError = null;
   }
 
   void _changed() {

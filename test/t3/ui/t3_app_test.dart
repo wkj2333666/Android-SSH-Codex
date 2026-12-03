@@ -170,6 +170,99 @@ void main() {
         server.socket.commands.single, containsPair('projectId', 'project-2'));
   });
 
+  _testApp('applies T3 lineage to thread lists, search and live updates',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    const forkLineage = {
+      'parentThreadId': 'root',
+      'relationshipToParent': 'fork',
+      'rootThreadId': 'root',
+      'sideChat': false,
+      'workflowStep': false,
+    };
+    final fork = {
+      ..._shellThread('fork', 'Fork discussion', _codex),
+      'lineage': forkLineage,
+    };
+    server.socket.chunk(_subscribeShell, [
+      {
+        'kind': 'snapshot',
+        'snapshot': {
+          'schemaVersion': 2,
+          'snapshotSequence': 9,
+          'projects': [_project('project-1', 'App project', model: _codex)],
+          'threads': [
+            _shellThread('root', 'Root discussion', _codex),
+            fork,
+            {
+              ..._shellThread('subagent', 'Subagent discussion', _codex),
+              'lineage': {...forkLineage, 'relationshipToParent': 'subagent'},
+            },
+            {
+              ..._shellThread('side-chat', 'Side chat discussion', _codex),
+              'lineage': {...forkLineage, 'sideChat': true},
+            },
+            {
+              ..._shellThread('workflow', 'Workflow step discussion', _codex),
+              'lineage': {
+                'parentThreadId': null,
+                'relationshipToParent': null,
+                'rootThreadId': 'workflow',
+                'workflowStep': true,
+              },
+            },
+          ],
+          'archivedThreads': [],
+        },
+      },
+      {'kind': 'synchronized'},
+    ]);
+    await _finishAnimations(tester);
+    expect(server.controller.shellState.threads.keys,
+        unorderedEquals(['root', 'fork', 'subagent', 'side-chat', 'workflow']));
+
+    final search = _hint('Search threads');
+    for (final mode in ['Projects', 'Threads']) {
+      await _tapFinder(tester, _modeTab(mode));
+      for (final query in ['', 'discussion']) {
+        await tester.enterText(search, query);
+        await tester.pump();
+        expect(find.text('Root discussion'), findsOneWidget);
+        expect(find.text('Fork discussion'), findsOneWidget);
+        expect(find.text('Subagent discussion'), findsNothing);
+        expect(find.text('Side chat discussion'), findsNothing);
+        expect(find.text('Workflow step discussion'), findsNothing);
+      }
+    }
+
+    await tester.enterText(search, 'fork discussion');
+    await tester.pump();
+    for (final (sequence, sideChat) in [(10, true), (11, false)]) {
+      server.socket.chunk(_subscribeShell, [
+        {
+          'kind': 'thread.updated',
+          'sequence': sequence,
+          'location': 'active',
+          'thread': {
+            ...fork,
+            'lineage': {...forkLineage, 'sideChat': sideChat}
+          },
+        },
+      ]);
+      await _finishAnimations(tester);
+      expect(find.text('Fork discussion'),
+          sideChat ? findsNothing : findsOneWidget);
+      expect(find.text('No matching threads'),
+          sideChat ? findsOneWidget : findsNothing);
+    }
+
+    await server.controller.selectThread('subagent');
+    await _finishAnimations(tester);
+    expect(server.socket.payload(_subscribeThread)['threadId'], 'subagent');
+    expect(tester.widget<T3ThreadView>(find.byType(T3ThreadView)).thread?.id,
+        'subagent');
+  });
+
   _testApp('steers, edits, cancels and resumes from the thread queue panel',
       (tester, server) async {
     await server.mountWorkspace(tester);
@@ -634,6 +727,27 @@ void main() {
     expect(send['threadId'], threadId);
     expect(send['modelSelection'], selection);
     expect(send['dispatchMode'], {'type': 'start_immediately'});
+  });
+
+  _testApp('retries a thread from its error view and keeps the connection',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(tester,
+        snapshot: {..._threadSnapshot(), 'projection': null});
+    expect(find.text('Could not load this thread'), findsOneWidget);
+    expect(find.text('Loading thread…'), findsNothing);
+    expect(server.controller.isConnected, isTrue);
+
+    await _tap(tester, 'Retry');
+    expect(find.text('Loading thread…'), findsOneWidget);
+    server.socket.chunk(_subscribeThread, [
+      _threadSnapshot(items: [_assistant('existing', 1, 'Existing reply')]),
+      {'kind': 'synchronized'},
+    ]);
+    await _finishAnimations(tester);
+    expect(find.text('Existing reply', findRichText: true), findsOneWidget);
+    expect(find.text('Could not load this thread'), findsNothing);
+    expect(server.controller.isConnected, isTrue);
   });
 
   _testApp('renders a streaming turn with math and loads earlier turns',

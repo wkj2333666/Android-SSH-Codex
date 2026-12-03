@@ -893,6 +893,126 @@ void main() {
     expect(h.tunnelCloses, 0);
   });
 
+  _test('a malformed thread snapshot leaves the shell and other threads usable',
+      (h) async {
+    const subscription = 'orchestration.subscribeThread';
+    const shell = 'orchestration.subscribeShell';
+    const imported = 'import:codex:fixture';
+    final c = h.controller;
+    await h.connect();
+    final socket = h.sockets.single;
+    socket.chunk(shell, [_shellSnapshot]);
+    await c.selectThread(imported);
+    final request = socket.requestId(subscription);
+    socket.chunk(subscription, [
+      {..._threadSnapshot(imported), 'projection': null},
+      _threadSnapshot(imported),
+    ]);
+    await pumpEventQueue(times: 1);
+
+    expect(c.activeThreadError, isA<T3SchemaException>());
+    expect(c.activeThreadState.projection, isNull);
+    expect(c.activeThreadId, imported);
+    expect(c.isConnected, isTrue);
+    expect(c.lastError, isNull);
+    expect(socket.closeCalls, 0);
+    expect(h.ssh.single.closeCalls, 0);
+    expect(h.tunnelCloses, 0);
+    expect(socket.sent,
+        contains(equals({'_tag': 'Interrupt', 'requestId': request})));
+    socket.chunk(shell, [
+      _shellEnrichment,
+      {'kind': 'synchronized'}
+    ]);
+    await pumpEventQueue(times: 1);
+    expect(c.shellState.isSynchronized, isTrue);
+    expect(c.projectById('project-1')?.title, 'Updated Workspace');
+
+    await c.selectThread('thread-1');
+    expect(c.activeThreadError, isNull);
+    socket.chunk(subscription, [_threadSnapshot('thread-1')]);
+    await pumpEventQueue(times: 1);
+    expect(c.activeThreadState.projection?.thread.id, 'thread-1');
+    await c.selectThread(imported);
+    socket.chunk(subscription, [_threadSnapshot(imported)]);
+    await pumpEventQueue(times: 1);
+    expect(c.activeThreadState.projection?.thread.id, imported);
+    expect(c.activeThreadError, isNull);
+    expect(h.sockets, [socket]);
+  });
+
+  _test(
+      'retrying a failed live thread gets a fresh snapshot on the same socket',
+      (h) async {
+    const subscription = 'orchestration.subscribeThread';
+    final c = h.controller;
+    await h.connect();
+    await c.selectThread('thread-1');
+    final socket = h.sockets.single;
+    final request = socket.requestId(subscription);
+    socket.chunk(subscription, [
+      _threadSnapshot('thread-1'),
+      {'kind': 'synchronized'},
+      _turnUpdate,
+    ]);
+    await pumpEventQueue(times: 1);
+    final projection = c.activeThreadState.projection;
+    expect(c.activeThreadState.isSynchronized, isTrue);
+    socket.chunk(subscription, [
+      {'kind': 'event', 'sequence': 13, 'event': <String, Object?>{}},
+    ]);
+    await pumpEventQueue(times: 1);
+
+    expect(c.activeThreadError, isA<T3SchemaException>());
+    expect(c.activeThreadState.projection, same(projection));
+    expect(c.activeThreadState.sequence, 12);
+    expect(c.activeThreadState.isSynchronized, isFalse);
+    expect(c.isConnected, isTrue);
+    await c.selectThread('thread-1');
+    expect(socket.requestId(subscription), isNot(request));
+    expect(socket.payload(subscription), isNot(contains('afterSequence')));
+    expect(c.activeThreadError, isNull);
+    socket.chunk(subscription, [
+      _threadSnapshot('thread-1'),
+      {'kind': 'synchronized'},
+    ]);
+    await pumpEventQueue(times: 1);
+    expect(c.activeThreadState.projection?.thread.id, 'thread-1');
+    expect(c.activeThreadState.isSynchronized, isTrue);
+    expect(h.sockets, [socket]);
+  });
+
+  for (final unexpectedEnd in [false, true]) {
+    _test(
+        unexpectedEnd
+            ? 'a thread stream ending is local to the active thread'
+            : 'a thread projection RPC failure is local to the active thread',
+        (h) async {
+      const subscription = 'orchestration.subscribeThread';
+      final c = h.controller;
+      await h.connect();
+      await c.selectThread('thread-1');
+      final socket = h.sockets.single;
+      if (unexpectedEnd) {
+        socket.succeed(subscription);
+      } else {
+        socket.fail(subscription, {
+          '_tag': 'OrchestrationV2GetThreadProjectionError',
+          'message': 'Failed to load thread projection',
+        });
+      }
+      await pumpEventQueue(times: 1);
+      expect(c.activeThreadError,
+          unexpectedEnd ? isA<StateError>() : isA<T3RpcException>());
+      expect(c.activeThreadId, 'thread-1');
+      expect(c.isConnected, isTrue);
+      expect(c.lastError, isNull);
+      expect(socket.closeCalls, 0);
+      c.clearActiveThread();
+      expect(c.activeThreadError, isNull);
+    });
+  }
+
   _test('clears the active thread, cancels its stream and invalidates old work',
       (h) async {
     final c = h.controller;

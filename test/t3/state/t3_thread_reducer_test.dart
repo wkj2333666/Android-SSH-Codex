@@ -44,7 +44,7 @@ Map<String, Object?> _snapshot({
       'hasMoreHistory': true,
       'historyCursor': 'page-1',
       'latestLocalTurnOrdinal': 10,
-      'projection': {
+      'projection': <String, Object?>{
         'thread': appThread('thread-1'),
         'runs': [],
         'attempts': [],
@@ -141,6 +141,96 @@ const _subagent = <String, Object?>{
 };
 
 void main() {
+  test('replays desktop import history with a subagent and tool calls', () {
+    const threadId = 'import:codex:fixture';
+    final subagent = {
+      ...turnItem('subagent', id: 'delegated', ordinal: 1),
+      'threadId': threadId,
+      'subagentId': 'subagent-node',
+      'origin': 'app_owned',
+      'driver': 'codex',
+      'providerInstanceId': 'codex',
+      'childThreadId': 'child-thread',
+      'prompt': 'Inspect the fixture',
+      // v0.1.13 sends an explicit null for projected undefined progress.
+      'progress': null,
+      'result': 'Completed',
+    };
+    final tool = {
+      ...turnItem('dynamic_tool', id: 'tool', ordinal: 2),
+      'threadId': threadId,
+      'toolName': 'inspect',
+      'input': {'target': 'fixture'},
+      'output': [
+        {'type': 'text', 'text': 'Result'},
+      ],
+    };
+    final command = {
+      ...turnItem('command_execution', id: 'command', ordinal: 3),
+      'threadId': threadId,
+      'input': 'test-example',
+      'exitCode': null,
+      'output': null,
+    };
+    final answer = {
+      ..._assistant('answer', 4, 'Done'),
+      'threadId': threadId,
+      'phase': null,
+    };
+    final snapshot = _snapshot(items: [subagent, tool, command, answer]);
+    (snapshot['projection']! as Map<String, Object?>).addAll({
+      'thread': appThread(threadId),
+      'runs': [
+        {
+          ..._run('run-1', 1, 'completed'),
+          'threadId': threadId,
+          'queueHeld': null
+        },
+      ],
+      'subagents': [
+        {..._subagent, 'threadId': threadId},
+      ],
+    });
+    final state = T3ThreadReducer.apply(const T3ThreadStreamState(), snapshot);
+    final projection = state.projection!;
+    expect(projection.thread.id, threadId);
+    expect(projection.runs.single.queueHeld, isFalse);
+    expect(projection.subagents.single['id'], 'subagent-node');
+    expect(projection.visibleTurnItems.map((item) => item.id),
+        ['delegated', 'tool', 'command', 'answer']);
+    expect((projection.visibleTurnItems[0] as T3SubagentItem).progress, isNull);
+    expect((projection.visibleTurnItems[1] as T3UnknownTurnItem).rawType,
+        'dynamic_tool');
+    expect((projection.visibleTurnItems[2] as T3CommandExecutionItem).exitCode,
+        isNull);
+
+    final live = T3ThreadReducer.apply(
+      state,
+      _event(6, 'turn-item.updated', {...subagent, 'progress': 'Inspected'},
+          threadId: threadId),
+    );
+    final earlier = {...subagent, 'id': 'earlier', 'ordinal': 0};
+    final history = T3ThreadReducer.prependHistoryPage(
+      live,
+      cursor: 'page-1',
+      rawPage: {
+        'snapshotSequence': 6,
+        'items': [_visible(earlier, 0)],
+        'hasMoreHistory': false,
+        'nextCursor': null,
+      },
+    );
+    expect(history.sequence, 6);
+    expect(history.projection!.visibleTurnItems.map((item) => item.id),
+        ['earlier', 'delegated', 'tool', 'command', 'answer']);
+    expect((history.projection!.visibleTurnItems[1] as T3SubagentItem).progress,
+        'Inspected');
+    expect(
+        () => T3TurnItem.fromJson({...subagent, 'progress': false}),
+        throwsA(isA<T3SchemaException>()
+            .having((error) => error.path, 'path', 'TurnItem.progress')));
+  });
+
   test(
       'snapshot ordering, catch-up, and streaming replacements are deterministic',
       () {

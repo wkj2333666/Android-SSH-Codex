@@ -1,5 +1,6 @@
 import 't3_server_config.dart';
 
+// The T3 JSON codec can encode explicitly undefined optional fields as null.
 sealed class T3TurnItem {
   T3TurnItem._(T3Wire wire)
       : id = wire.id('id'),
@@ -92,8 +93,8 @@ final class T3AssistantMessageItem extends T3TurnItem {
       : messageId = wire.id('messageId'),
         text = wire.required<String>('text'),
         streaming = wire.required<bool>('streaming'),
-        phase = wire.optional<String>('phase'),
-        attachments = wire.json.containsKey('attachments')
+        phase = wire.nullable<String>('phase', optional: true),
+        attachments = wire.json['attachments'] != null
             ? _records(wire, 'attachments', (attachment) {
                 attachment.id('id');
                 attachment.id('type');
@@ -138,7 +139,7 @@ final class T3TodoListItem extends T3TurnItem {
           step.id('text');
           step.literal('status', const ['pending', 'running', 'completed']);
         }),
-        explanation = wire.optional<String>('explanation'),
+        explanation = wire.nullable<String>('explanation', optional: true),
         super._();
 
   final String planId;
@@ -149,8 +150,8 @@ final class T3TodoListItem extends T3TurnItem {
 final class T3CommandExecutionItem extends T3TurnItem {
   T3CommandExecutionItem._(super.wire)
       : input = wire.required<String>('input'),
-        output = wire.optional<String>('output'),
-        exitCode = wire.optional<int>('exitCode'),
+        output = wire.nullable<String>('output', optional: true),
+        exitCode = wire.nullable<int>('exitCode', optional: true),
         super._();
 
   final String input;
@@ -161,12 +162,12 @@ final class T3CommandExecutionItem extends T3TurnItem {
 final class T3FileChangeItem extends T3TurnItem {
   T3FileChangeItem._(super.wire)
       : fileName = wire.id('fileName'),
-        additions = wire.optional<int>('additions'),
-        deletions = wire.optional<int>('deletions'),
-        diffStr = wire.optional<String>('diffStr'),
-        oldStr = wire.optional<String>('oldStr'),
-        newStr = wire.optional<String>('newStr'),
-        changes = wire.json.containsKey('changes')
+        additions = wire.nullable<int>('additions', optional: true),
+        deletions = wire.nullable<int>('deletions', optional: true),
+        diffStr = wire.nullable<String>('diffStr', optional: true),
+        oldStr = wire.nullable<String>('oldStr', optional: true),
+        newStr = wire.nullable<String>('newStr', optional: true),
+        changes = wire.json['changes'] != null
             ? _records(wire, 'changes', (change) {
                 change.id('operation');
                 change.id('path');
@@ -185,8 +186,8 @@ final class T3FileChangeItem extends T3TurnItem {
 
 final class T3FileSearchItem extends T3TurnItem {
   T3FileSearchItem._(super.wire)
-      : pattern = wire.optional<String>('pattern'),
-        results = wire.json.containsKey('results')
+      : pattern = wire.nullable<String>('pattern', optional: true),
+        results = wire.json['results'] != null
             ? _records(wire, 'results', (result) => result.id('fileName'))
             : const [],
         super._();
@@ -197,10 +198,10 @@ final class T3FileSearchItem extends T3TurnItem {
 
 final class T3WebSearchItem extends T3TurnItem {
   T3WebSearchItem._(super.wire)
-      : patterns = wire.json.containsKey('patterns')
+      : patterns = wire.json['patterns'] != null
             ? wire.list('patterns', T3Wire.asString)
             : const [],
-        results = wire.json.containsKey('results')
+        results = wire.json['results'] != null
             ? wire.objects(
                 'results', (result) => T3Wire.freezeObject(result.json))
             : const [],
@@ -220,9 +221,9 @@ final class T3ApprovalRequestItem extends T3TurnItem {
           'mcp-elicitation',
           'permission',
         ]),
-        prompt = wire.optional<String>('prompt'),
-        reason = wire.optional<String>('reason'),
-        options = wire.json.containsKey('options')
+        prompt = wire.nullable<String>('prompt', optional: true),
+        reason = wire.nullable<String>('reason', optional: true),
+        options = wire.json['options'] != null
             ? _records(wire, 'options', (option) {
                 option.literal('decision', const [
                   'accept',
@@ -255,7 +256,7 @@ final class T3UserInputRequestItem extends T3TurnItem {
             option.id('description');
           });
         }),
-        responseMode = wire.optional<String>('responseMode'),
+        responseMode = wire.nullable<String>('responseMode', optional: true),
         super._();
 
   final String requestId;
@@ -271,7 +272,7 @@ final class T3SubagentItem extends T3TurnItem {
         providerInstanceId = wire.id('providerInstanceId'),
         childThreadId = wire.nullable<String>('childThreadId'),
         prompt = wire.required<String>('prompt'),
-        progress = wire.optional<String>('progress'),
+        progress = wire.nullable<String>('progress', optional: true),
         result = wire.nullable<String>('result'),
         super._();
 
@@ -306,7 +307,7 @@ final class T3ErrorItem extends T3TurnItem {
 final class T3SystemNoticeItem extends T3TurnItem {
   T3SystemNoticeItem._(super.wire)
       : message = wire.required<String>('message'),
-        level = wire.optional<String>('level'),
+        level = wire.nullable<String>('level', optional: true),
         super._();
 
   final String message;
