@@ -237,6 +237,15 @@ Each complete JSON frame decodes to either a single JSON `Map` or a JSON `List` 
 | `orchestration.dispatchCommand` | Unary | `OrchestrationV2Command` (see §7) | `{ sequence: int, ... }` |
 | `orchestration.forceStopThread` | Unary | `{ threadId: string }` | `{ ... }` |
 
+The shell stream is not a ready-made sidebar. Apply Desktop's lineage rule
+to project, recent, and search results: hide subagents, side chats, and
+workflow steps; keep ordinary forks. Retain the underlying thread records.
+
+An invalid thread snapshot or a rejected thread subscription is not evidence
+that SSH disconnected. Keep the workspace on its existing connection, show
+a thread-local error, and retry that thread with a fresh snapshot. A closed
+WebSocket still follows the normal reconnect path.
+
 ---
 
 ## 7. Frozen `OrchestrationV2Command` Payloads

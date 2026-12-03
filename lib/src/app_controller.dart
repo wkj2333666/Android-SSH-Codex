@@ -21,6 +21,7 @@ import 'ports/port_discovery.dart';
 import 'protocol/user_input_request.dart';
 import 'protocol/foreground_probe.dart';
 import 'protocol/json_rpc_client.dart';
+import 'protocol/rpc_transport.dart';
 import 'protocol/websocket_rpc_transport.dart';
 import 'tasks/task_catalog.dart';
 import 'tasks/task_draft.dart';
@@ -66,7 +67,6 @@ enum ConnectionStage {
   unixTunnel,
   rpcTunnel,
   initialize,
-  refresh,
 }
 
 final class QueuedTaskMessage {
@@ -181,7 +181,16 @@ bool requiresThreadResumeForSteer({required bool subscribed}) => !subscribed;
 final class AppController extends ChangeNotifier {
   AppController({required ProfileStore store})
       : _store = store,
-        _connector = SshConnector(store);
+        _connector = SshConnector(store),
+        _openTestTransport = null;
+
+  @visibleForTesting
+  AppController.withRpcTransportForTesting({
+    required ProfileStore store,
+    required Future<RpcTransport> Function(HostProfile) openTransport,
+  })  : _store = store,
+        _connector = SshConnector(store),
+        _openTestTransport = openTransport;
 
   factory AppController.memory({
     List<TaskSnapshot> cachedTasks = const [],
@@ -224,6 +233,7 @@ final class AppController extends ChangeNotifier {
     return controller;
   }
   final SshConnector _connector;
+  final Future<RpcTransport> Function(HostProfile)? _openTestTransport;
   Future<String> Function()? _testCreateAnonymousWorkspace;
   final ConnectionKeepAlive _keepAlive = ConnectionKeepAlive();
   bool _connectionWantsKeepAlive = false;
@@ -257,6 +267,8 @@ final class AppController extends ChangeNotifier {
   final TaskOperationLock _messageOperations = TaskOperationLock();
   final Map<String, Set<String>> _inFlightQueuedMessageIds = {};
   final TaskRefreshLock<CodexRemoteApi> _refreshOperations = TaskRefreshLock();
+  bool _isTaskListRefreshing = false;
+  String? _taskListRefreshError;
 
   List<HostProfile> _profiles = const [];
   List<RemoteProject> _projects = const [];
@@ -651,6 +663,8 @@ final class AppController extends ChangeNotifier {
       _turnIssues.takePopup(taskId, turnId);
 
   bool get isConnected => _connectionPhase == RemoteConnectionPhase.connected;
+  bool get isTaskListRefreshing => _isTaskListRefreshing;
+  String? get taskListRefreshError => _taskListRefreshError;
 
   bool isTaskDetailLoading(String taskId) =>
       _historyLoadState.taskId == taskId && _historyLoadState.isInitialLoading;
@@ -805,24 +819,9 @@ final class AppController extends ChangeNotifier {
     StreamSubscription<RpcServerRequest>? requests;
     var published = false;
     var stage = ConnectionStage.profile;
-    try {
-      if (!_inBackground) {
-        await setup.run('keepAlive', () => _setKeepAlive(true));
-      }
-      if (attempt != _connectionAttempt) return;
-      final secret =
-          await setup.run('profileSecret', () => _store.readSecret(profile.id));
-      if (!reconnecting && !preserveWorkspace) {
-        final projects = await setup.run(
-            'profileProjects', () => _store.readProjects(profile.id));
-        final activity = await setup.run(
-            'projectActivity', () => _readCachedProjectActivity(profile.id));
-        if (attempt != _connectionAttempt) return;
-        _projectActivityByCwd.addAll(activity);
-        _replaceSharedProjects(projects);
-        _taskCatalog.clear();
-        _historyLoadState.clear();
-      }
+    late final CodexRemoteApi api;
+
+    Future<RpcTransport> openSshTransport(HostSecret secret) async {
       stage = ConnectionStage.ssh;
       ssh = await setup.run<SshConnection>(
         stage.name,
@@ -841,9 +840,8 @@ final class AppController extends ChangeNotifier {
         closeLateResult: (connection) =>
             connection.close(reason: 'late_connection_setup_result'),
       );
-      if (attempt != _connectionAttempt) return;
       stage = ConnectionStage.remoteAppServer;
-      final client = ssh.client;
+      final client = ssh!.client;
       final socketPath = await setup.run(
           stage.name,
           () => resolveCodexSocketForProfile(
@@ -871,7 +869,6 @@ final class AppController extends ChangeNotifier {
                 },
                 profile,
               ));
-      if (attempt != _connectionAttempt) return;
       stage = ConnectionStage.unixTunnel;
       tunnel = await setup.run<SshUnixTunnel>(
           stage.name,
@@ -881,20 +878,52 @@ final class AppController extends ChangeNotifier {
                 environment: profile.environment,
               ),
           closeLateResult: (value) => value.close());
-      if (attempt != _connectionAttempt) return;
       stage = ConnectionStage.rpcTunnel;
-      final activeTunnel = tunnel;
+      final activeTunnel = tunnel!;
       setup.watchClosed(activeTunnel.firstFailure, () {});
-      final transport = await setup.run(
+      return setup.run(
           stage.name,
           () => WebSocketRpcTransport.connect(
                 Uri.parse('ws://127.0.0.1:${activeTunnel.localPort}/'),
               ),
           closeLateResult: (value) =>
               boundedConnectionCleanup('lateWebSocket', value.close));
+    }
+
+    try {
+      if (!_inBackground) {
+        await setup.run('keepAlive', () => _setKeepAlive(true));
+      }
+      if (attempt != _connectionAttempt) return;
+      final secret =
+          await setup.run('profileSecret', () => _store.readSecret(profile.id));
+      if (!reconnecting && !preserveWorkspace) {
+        final projects = await setup.run(
+            'profileProjects', () => _store.readProjects(profile.id));
+        final activity = await setup.run(
+            'projectActivity', () => _readCachedProjectActivity(profile.id));
+        if (attempt != _connectionAttempt) return;
+        _projectActivityByCwd.addAll(activity);
+        _replaceSharedProjects(projects);
+        _taskCatalog.clear();
+        _historyLoadState.clear();
+      }
+      final openTestTransport = _openTestTransport;
+      final RpcTransport transport;
+      if (openTestTransport == null) {
+        transport = await openSshTransport(secret);
+      } else {
+        stage = ConnectionStage.rpcTunnel;
+        transport = await setup.run(
+          stage.name,
+          () => openTestTransport(profile),
+          closeLateResult: (value) =>
+              boundedConnectionCleanup('lateRpcTransport', value.close),
+        );
+      }
       rpc = JsonRpcClient(transport)..start();
       setup.watchClosed(rpc.done, () {});
-      final api = CodexRemoteApi(rpc);
+      api = CodexRemoteApi(rpc);
       notifications = api.notifications.listen(
         (notification) => _handleNotification(attempt, notification),
       );
@@ -904,18 +933,6 @@ final class AppController extends ChangeNotifier {
       stage = ConnectionStage.initialize;
       await setup.run(stage.name, api.initialize);
       if (attempt != _connectionAttempt) return;
-      final catalog = await setup.run('modelCatalog', () async {
-        try {
-          return await api.readModelCatalog();
-        } catch (exception) {
-          debugPrint('Could not read remote model catalog: $exception');
-          return _models;
-        }
-      });
-      if (attempt != _connectionAttempt) return;
-      _models = catalog;
-      if (attempt != _connectionAttempt) return;
-
       _ssh = ssh;
       _tunnel = tunnel;
       _rpc = rpc;
@@ -923,51 +940,12 @@ final class AppController extends ChangeNotifier {
       _notificationSubscription = notifications;
       _requestSubscription = requests;
       _subscribedThreadIds = {};
-      published = true;
-      unawaited(rpc.done.then((_) => _handleTransportLoss(attempt, profile)));
-      stage = ConnectionStage.refresh;
-      await setup.run(
-          stage.name, () => refreshTasks(throwOnError: true, resetPages: true));
-      if (attempt != _connectionAttempt) return;
       _connectionPhase = RemoteConnectionPhase.connected;
-      // Optional forwarding failures are isolated from chat connectivity.
-      unawaited(portForwards.attach(
-          profile.id,
-          (host, port) async => SshPortForwardChannel(
-              await ssh!.client.forwardLocal(host, port))));
-      setup.dispose();
-      if (identical(_openingAttempt, setup)) _openingAttempt = null;
-      accountUsage.bind(api);
-      unawaited(accountUsage.refresh());
-      Diagnostics.record('connection.ready', {'attempt': attempt});
       _reconnectAttempt = 0;
       _expediteReconnect = false;
-      if (reconnecting || preserveWorkspace) {
-        await _recoverSelectedTaskAfterReconnect(
-          api,
-          attempt: attempt,
-          epoch: _epoch,
-          profileId: profile.id,
-        );
-      }
-      if (attempt != _connectionAttempt) return;
-      notifyListeners();
-      _startProjectDiscovery(
-        api,
-        attempt: attempt,
-        epoch: _epoch,
-        profileId: profile.id,
-      );
-      await _rememberAutoConnectHost(profile.id);
-      if (attempt != _connectionAttempt) return;
-      _startRefreshTimer();
-      _flushReadyQueuedPrompts();
-      for (final key in _savedDrafts.keys.toList()) {
-        if (key.$1 == profile.id) draftForTask(key.$2);
-      }
-      for (final entry in _drafts.entries) {
-        if (entry.key.$1 == profile.id) entry.value.resumeWaitingUploads();
-      }
+      published = true;
+      unawaited(rpc.done.then((_) => _handleTransportLoss(attempt, profile)));
+      Diagnostics.record('connection.ready', {'attempt': attempt});
     } catch (exception, stackTrace) {
       if (attempt != _connectionAttempt) return;
       _cancelHostKeyPrompt();
@@ -984,8 +962,6 @@ final class AppController extends ChangeNotifier {
       );
       debugPrintStack(stackTrace: stackTrace);
       _error = describeConnectionFailure(stage, exception, profile);
-      if (published) await _closeTransport(reason: 'connection_setup_failed');
-      if (attempt != _connectionAttempt) return;
       if (reconnecting) {
         _connectionPhase = RemoteConnectionPhase.reconnecting;
         _scheduleReconnect(profile, attempt);
@@ -1003,14 +979,67 @@ final class AppController extends ChangeNotifier {
           if (requests != null)
             boundedConnectionCleanup('requests', requests.cancel),
           if (rpc != null) boundedConnectionCleanup('rpc', rpc.close),
-          if (tunnel != null) boundedConnectionCleanup('tunnel', tunnel.close),
-          if (ssh != null)
-            boundedConnectionCleanup('ssh',
-                () => ssh!.close(reason: 'unpublished_connection_cleanup')),
+          if (tunnel case final openingTunnel?)
+            boundedConnectionCleanup('tunnel', openingTunnel.close),
+          if (ssh case final openingSsh?)
+            boundedConnectionCleanup(
+                'ssh',
+                () =>
+                    openingSsh.close(reason: 'unpublished_connection_cleanup')),
         ]);
       }
     }
+    if (attempt != _connectionAttempt) return;
+    final epoch = _epoch;
+    bool isCurrent() => _isCurrentSession(api, attempt, epoch, profile.id);
     notifyListeners();
+    if (!published || !isCurrent()) return;
+
+    if (ssh case final connection?) {
+      unawaited(portForwards.attach(
+          profile.id,
+          (host, port) async => SshPortForwardChannel(
+              await connection.client.forwardLocal(host, port))));
+    }
+    accountUsage.bind(api);
+    if (!isCurrent()) return;
+    unawaited(_rememberAutoConnectHost(profile.id));
+    _startRefreshTimer();
+    unawaited(_loadModelCatalog(api, attempt, epoch, profile.id));
+    unawaited(accountUsage.refresh());
+    if (!isCurrent()) return;
+    unawaited(refreshTasks(resetPages: true));
+    if (!isCurrent()) return;
+    if ((reconnecting || preserveWorkspace) &&
+        !_historyLoadState.isInitialLoading) {
+      unawaited(_reloadSelectedTask());
+    }
+    if (!isCurrent()) return;
+    _flushReadyQueuedPrompts();
+    for (final key in _savedDrafts.keys.toList()) {
+      if (key.$1 == profile.id) draftForTask(key.$2);
+    }
+    for (final entry in _drafts.entries) {
+      if (entry.key.$1 == profile.id) entry.value.resumeWaitingUploads();
+    }
+  }
+
+  Future<void> _loadModelCatalog(
+    CodexRemoteApi api,
+    int attempt,
+    int epoch,
+    String profileId,
+  ) async {
+    try {
+      final catalog = await api.readModelCatalog();
+      if (!_isCurrentSession(api, attempt, epoch, profileId)) return;
+      _models = catalog;
+      notifyListeners();
+    } catch (exception) {
+      if (_isCurrentSession(api, attempt, epoch, profileId)) {
+        debugPrint('Could not read remote model catalog: $exception');
+      }
+    }
   }
 
   Future<void> _handleTransportLoss(int attempt, HostProfile profile) async {
@@ -1026,10 +1055,10 @@ final class AppController extends ChangeNotifier {
     }
     _connectionPhase = RemoteConnectionPhase.reconnecting;
     _error = 'Remote connection lost. Reconnecting...';
+    final closing = _closeTransport(reason: 'transport_loss_cleanup');
     notifyListeners();
-    await _closeTransport(reason: 'transport_loss_cleanup');
+    await closing;
     if (attempt == _connectionAttempt) {
-      notifyListeners();
       _scheduleReconnect(profile, attempt);
     }
   }
@@ -1075,7 +1104,9 @@ final class AppController extends ChangeNotifier {
     if (_inBackground || !isConnected) return;
     _refreshTimer = Timer.periodic(
       const Duration(seconds: 10),
-      (_) => unawaited(refreshTasks()),
+      (_) {
+        if (!isTaskListRefreshing) unawaited(refreshTasks());
+      },
     );
   }
 
@@ -1119,8 +1150,7 @@ final class AppController extends ChangeNotifier {
         _expediteReconnect = true;
         await _handleTransportLoss(attempt, profile);
       } else if (available) {
-        await _recoverSelectedTaskAfterReconnect(api,
-            attempt: attempt, epoch: epoch, profileId: profile.id);
+        unawaited(_reloadSelectedTask());
       }
     } catch (error) {
       Diagnostics.record(
@@ -1230,14 +1260,12 @@ final class AppController extends ChangeNotifier {
       }
       _expediteReconnect = false;
       _startRefreshTimer();
-      unawaited(_recoverSelectedTaskAfterReconnect(
-        api,
-        attempt: attempt,
-        epoch: epoch,
-        profileId: profile.id,
-      ));
+      if (!_historyLoadState.isInitialLoading) {
+        unawaited(_reloadSelectedTask());
+      }
       if (_isCurrentSession(api, attempt, epoch, profile.id) &&
-          !_inBackground) {
+          !_inBackground &&
+          !isTaskListRefreshing) {
         unawaited(refreshTasks());
       }
     } catch (exception) {
@@ -1280,19 +1308,16 @@ final class AppController extends ChangeNotifier {
   }
 
   Future<void> refreshTasks({
-    bool throwOnError = false,
     bool resetPages = false,
   }) async {
     final api = _api;
     final epoch = _epoch;
     final attempt = _connectionAttempt;
     final hostId = _workspaceHostId;
-    final connecting = _connectionPhase == RemoteConnectionPhase.connecting ||
-        _connectionPhase == RemoteConnectionPhase.reconnecting;
     if (api == null ||
         hostId == null ||
         hostId != _selectedHostId ||
-        (!isConnected && !connecting)) {
+        !isConnected) {
       return;
     }
     bool isCurrent() => _isCurrentSession(api, attempt, epoch, hostId);
@@ -1302,19 +1327,22 @@ final class AppController extends ChangeNotifier {
       resetPages: resetPages,
     );
     if (operation == null) return;
+    _isTaskListRefreshing = true;
+    notifyListeners();
     var resetNext = resetPages;
+    RemoteTaskPage? discoveryHead;
     try {
-      while (true) {
+      while (isCurrent()) {
         final shouldResetPages = resetNext;
         resetNext = false;
-        await _syncSharedProjects(api, epoch);
+        final projectSyncError = await _syncSharedProjects(api, epoch);
         if (!isCurrent()) return;
         final initialProject = selectedProject;
         final token = _taskReducer.beginRefresh(epoch);
         final heads = await Future.wait([
           api.readTaskPage(),
           if (initialProject != null) _readProjectTasks(api, initialProject),
-        ]);
+        ], eagerError: true);
         if (!isCurrent()) return;
         final unassignedPage = heads.first;
         _discoverProjects(unassignedPage.tasks);
@@ -1383,23 +1411,28 @@ final class AppController extends ChangeNotifier {
           snapshots.values,
           project,
         );
+        _taskListRefreshError = projectSyncError;
+        discoveryHead = unassignedPage;
         notifyListeners();
-        if (isConnected) _flushReadyQueuedPrompts();
+        if (!isCurrent()) return;
+        _flushReadyQueuedPrompts();
         final queuedResetPages = operation.takeQueuedResetPages();
-        if (queuedResetPages == null || !isConnected) break;
+        if (queuedResetPages == null) break;
         resetNext = queuedResetPages;
       }
-      if (isConnected && isCurrent()) {
-        _startProjectDiscovery(api,
-            attempt: attempt, epoch: epoch, profileId: hostId);
-      }
     } catch (exception) {
-      if (throwOnError) rethrow;
       if (!isCurrent()) return;
-      _error = _friendlyError(exception);
-      notifyListeners();
+      _taskListRefreshError = _friendlyError(exception);
     } finally {
       _refreshOperations.release(operation);
+      if (isCurrent()) {
+        _isTaskListRefreshing = false;
+        notifyListeners();
+      }
+    }
+    if (discoveryHead != null && isCurrent()) {
+      _startProjectDiscovery(api, discoveryHead,
+          attempt: attempt, epoch: epoch, profileId: hostId);
     }
   }
 
@@ -1441,7 +1474,9 @@ final class AppController extends ChangeNotifier {
     return (page: page, details: details);
   }
 
-  Future<void> retrySelectedTaskDetails() async {
+  Future<void> retrySelectedTaskDetails() => _reloadSelectedTask();
+
+  Future<void> _reloadSelectedTask() async {
     final taskId = _selectedTaskId;
     if (taskId != null) await _loadInitialTaskContext(taskId);
   }
@@ -1450,63 +1485,102 @@ final class AppController extends ChangeNotifier {
     final api = _api;
     final epoch = _epoch;
     if (api == null || !isConnected) return;
-    unawaited(_refreshGoal(taskId));
     final attempt = _connectionAttempt;
     final profileId = _selectedHostId!;
+    bool isCurrent() => _isCurrentSession(api, attempt, epoch, profileId);
+    unawaited(_refreshGoal(taskId));
     final predictionRevision = ++_predictionRevision;
     final token = _historyLoadState.beginInitial(taskId);
     notifyListeners();
+    if (!isCurrent()) return;
     try {
-      String? subscriptionError;
-      try {
-        await _ensureThreadSubscribed(taskId,
-            api: api, attempt: attempt, epoch: epoch, profileId: profileId);
-      } catch (exception) {
-        subscriptionError =
-            'Live updates unavailable: ${_friendlyError(exception)}';
-      }
-      if (!_isCurrentSession(api, attempt, epoch, profileId) ||
-          _selectedTaskId != taskId) {
-        return;
-      }
       _agentDeltaBatcher.flush();
       final readToken = _taskReducer.captureItemsRead(epoch, taskId);
       final page = await api.readThreadTurnsPage(taskId);
-      if (api != _api || epoch != _epoch) return;
+      if (!isCurrent()) return;
       if (!_historyLoadState.complete(token, nextCursor: page.nextCursor)) {
         return;
       }
       _agentDeltaBatcher.flush();
       _taskReducer.mergeLatestItems(epoch, taskId, page.items,
           readToken: readToken);
+      final subscribed = _subscribedThreadIds.contains(taskId);
       unawaited(_restoreLatestTurnMetadata(
         api,
         epoch,
-        taskId,
+        token,
         predictionRevision: predictionRevision,
-        subscribed: subscriptionError == null,
+        subscribed: subscribed,
       ));
-      if (subscriptionError != null) {
-        _historyLoadState.fail(token, subscriptionError);
+      if (!subscribed) {
+        unawaited(_rejoinLoadedTask(
+          token,
+          api: api,
+          attempt: attempt,
+          epoch: epoch,
+          profileId: profileId,
+          predictionRevision: predictionRevision,
+        ));
       }
     } catch (exception) {
-      if (api != _api || epoch != _epoch) return;
+      if (!isCurrent()) return;
       _historyLoadState.fail(token, _friendlyError(exception));
     }
     notifyListeners();
   }
 
+  Future<void> _rejoinLoadedTask(
+    TaskHistoryPageToken token, {
+    required CodexRemoteApi api,
+    required int attempt,
+    required int epoch,
+    required String profileId,
+    required int predictionRevision,
+  }) async {
+    final taskId = token.taskId;
+    bool isCurrent() =>
+        _isCurrentSession(api, attempt, epoch, profileId) &&
+        _historyLoadState.isCurrentInitial(token);
+    try {
+      // Resume is the subscription RPC. Only rejoin a thread this server
+      // already has in memory so opening history doesn't acquire a writer.
+      if (!await api.isThreadLoaded(taskId) || !isCurrent()) return;
+      await _ensureThreadSubscribed(taskId,
+          api: api, attempt: attempt, epoch: epoch, profileId: profileId);
+      if (!isCurrent()) return;
+      // Catch up on items written between the history read and live join.
+      await _catchUpTaskItems(taskId,
+          api: api, epoch: epoch, isCurrent: isCurrent);
+      if (!isCurrent()) return;
+      await _restoreLatestTurnMetadata(
+        api,
+        epoch,
+        token,
+        predictionRevision: predictionRevision,
+        subscribed: true,
+      );
+    } catch (exception) {
+      if (!isCurrent()) return;
+      _historyLoadState.reportLiveError(
+          token, 'Live updates unavailable: ${_friendlyError(exception)}');
+      notifyListeners();
+    }
+  }
+
   Future<void> _restoreLatestTurnMetadata(
     CodexRemoteApi api,
     int epoch,
-    String taskId, {
+    TaskHistoryPageToken token, {
     required int predictionRevision,
     required bool subscribed,
   }) async {
+    final taskId = token.taskId;
     final revision = _turnIssues.revision;
     try {
       final latest = await api.readLatestTurnMetadata(taskId);
-      if (api != _api || epoch != _epoch || taskId != _selectedTaskId) {
+      if (api != _api ||
+          epoch != _epoch ||
+          !_historyLoadState.isCurrentInitial(token)) {
         return;
       }
       final issue = latest.issue;
@@ -1515,13 +1589,18 @@ final class AppController extends ChangeNotifier {
         notifyListeners();
       }
       final turnId = latest.completedTurnId;
-      if (turnId != null &&
-          subscribed &&
-          predictionRevision == _predictionRevision) {
-        // A completion missed while away can leave a cached active turn.
-        // The revision prevents this snapshot from replacing a live update.
-        if (_activeTurnIds.remove(taskId) != null) notifyListeners();
-        unawaited(_requestPrediction(taskId, turnId, fromHistory: true));
+      if (predictionRevision == _predictionRevision) {
+        // A snapshot must not overwrite turn events received while reading.
+        final previous = _activeTurnIds[taskId];
+        if (latest.activeTurnId case final activeTurnId?) {
+          _activeTurnIds[taskId] = activeTurnId;
+        } else {
+          _activeTurnIds.remove(taskId);
+        }
+        if (previous != latest.activeTurnId) notifyListeners();
+        if (turnId != null && subscribed) {
+          unawaited(_requestPrediction(taskId, turnId, fromHistory: true));
+        }
       }
     } catch (_) {
       // Turn metadata is optional; loading the timeline must remain separate.
@@ -1683,8 +1762,8 @@ final class AppController extends ChangeNotifier {
     return true;
   }
 
-  Future<void> _syncSharedProjects(CodexRemoteApi api, int epoch) async {
-    if (_unsupportedProjectsApi == api) return;
+  Future<String?> _syncSharedProjects(CodexRemoteApi api, int epoch) async {
+    if (_unsupportedProjectsApi == api) return null;
     try {
       await _withProjectSync<void>(api, epoch, (sync) async {
         final projects = await sync.synchronize();
@@ -1694,16 +1773,17 @@ final class AppController extends ChangeNotifier {
         }
       });
     } on RpcRemoteException catch (error) {
-      if (api != _api || epoch != _epoch) return;
+      if (api != _api || epoch != _epoch) return null;
       if (error.code == -32601) {
         _unsupportedProjectsApi = api;
       } else {
-        _error = 'Project sync failed: ${_friendlyError(error)}';
+        return 'Project sync failed: ${_friendlyError(error)}';
       }
     } catch (error) {
-      if (api != _api || epoch != _epoch) return;
-      _error = 'Project sync failed: ${_friendlyError(error)}';
+      if (api != _api || epoch != _epoch) return null;
+      return 'Project sync failed: ${_friendlyError(error)}';
     }
+    return null;
   }
 
   Future<void> saveProject({
@@ -1956,25 +2036,29 @@ final class AppController extends ChangeNotifier {
   void _discoverProjects(Iterable<TaskSnapshot> tasks) {
     final hostId = _workspaceHostId;
     if (hostId == null || hostId != _selectedHostId) return;
+    if (_projectActivityDuringDiscovery case final observed?) {
+      _mergeProjectActivity(observed, tasks);
+    }
+    if (!_mergeProjectActivity(_projectActivityByCwd, tasks)) return;
+    _updateProjects();
+    _cacheProjectActivity(hostId);
+  }
+
+  bool _mergeProjectActivity(
+    Map<String, DateTime> activity,
+    Iterable<TaskSnapshot> tasks,
+  ) {
     var changed = false;
     for (final task in tasks) {
       final cwd = unassignedProjectCwd(task.cwd, task.projectId);
       if (cwd == null) continue;
-      final observed = _projectActivityDuringDiscovery;
-      final observedAt = observed?[cwd];
-      if (observed != null &&
-          (observedAt == null || task.updatedAt.isAfter(observedAt))) {
-        observed[cwd] = task.updatedAt;
-      }
-      final current = _projectActivityByCwd[cwd];
+      final current = activity[cwd];
       if (current == null || task.updatedAt.isAfter(current)) {
-        _projectActivityByCwd[cwd] = task.updatedAt;
+        activity[cwd] = task.updatedAt;
         changed = true;
       }
     }
-    if (!changed) return;
-    _updateProjects();
-    _cacheProjectActivity(hostId);
+    return changed;
   }
 
   Future<Map<String, DateTime>> _readCachedProjectActivity(
@@ -2003,7 +2087,8 @@ final class AppController extends ChangeNotifier {
   }
 
   void _startProjectDiscovery(
-    CodexRemoteApi api, {
+    CodexRemoteApi api,
+    RemoteTaskPage head, {
     required int attempt,
     required int epoch,
     required String profileId,
@@ -2014,6 +2099,7 @@ final class AppController extends ChangeNotifier {
     _projectActivityDuringDiscovery = {};
     unawaited(_discoverAllProjects(
       api,
+      head,
       attempt: attempt,
       epoch: epoch,
       profileId: profileId,
@@ -2021,23 +2107,27 @@ final class AppController extends ChangeNotifier {
   }
 
   Future<void> _discoverAllProjects(
-    CodexRemoteApi api, {
+    CodexRemoteApi api,
+    RemoteTaskPage head, {
     required int attempt,
     required int epoch,
     required String profileId,
   }) async {
+    bool isCurrent() => _isCurrentSession(api, attempt, epoch, profileId);
     try {
-      final activity = await api.readProjectActivity(
-        checkSession: () =>
-            _ensureCurrentSession(api, attempt, epoch, profileId),
-      );
-      if (!_isCurrentSession(api, attempt, epoch, profileId)) return;
       final observed = _projectActivityDuringDiscovery!;
-      for (final entry in activity.entries) {
-        final current = observed[entry.key];
-        if (current == null || entry.value.isAfter(current)) {
-          observed[entry.key] = entry.value;
+      _mergeProjectActivity(observed, head.tasks);
+      final seenCursors = <String>{};
+      var cursor = head.nextCursor;
+      while (cursor != null) {
+        if (!seenCursors.add(cursor)) {
+          throw StateError(
+              'Task pagination repeated a cursor during project discovery.');
         }
+        final page = await api.readTaskPage(cursor: cursor);
+        if (!isCurrent()) return;
+        _mergeProjectActivity(observed, page.tasks);
+        cursor = page.nextCursor;
       }
       _projectActivityDuringDiscovery = null;
       if (mapEquals(observed, _projectActivityByCwd)) return;
@@ -2048,9 +2138,9 @@ final class AppController extends ChangeNotifier {
       final before = _selectedProjectId;
       if (!_updateProjects()) return;
       notifyListeners();
-      if (before != _selectedProjectId) await refreshTasks();
+      if (isCurrent() && before != _selectedProjectId) await refreshTasks();
     } catch (exception) {
-      if (_isCurrentSession(api, attempt, epoch, profileId)) {
+      if (isCurrent()) {
         _projectActivityDuringDiscovery = null;
         debugPrint('Could not discover remote projects: $exception');
       }
@@ -2758,24 +2848,30 @@ final class AppController extends ChangeNotifier {
     ));
   }
 
-  Future<void> _recoverSelectedTaskAfterReconnect(
-    CodexRemoteApi api, {
-    required int attempt,
+  Future<void> _catchUpTaskItems(
+    String threadId, {
+    required CodexRemoteApi api,
     required int epoch,
-    required String profileId,
+    required bool Function() isCurrent,
   }) async {
-    final threadId = _selectedTaskId;
-    if (threadId == null) return;
-    await _loadInitialTaskContext(threadId);
-    if (!_isCurrentSession(api, attempt, epoch, profileId)) return;
-    await _catchUpTaskContext(
-      threadId,
-      api: api,
-      attempt: attempt,
-      epoch: epoch,
-      profileId: profileId,
-      readItems: false,
-    );
+    try {
+      _agentDeltaBatcher.flush();
+      final readToken = _taskReducer.captureItemsRead(epoch, threadId);
+      final page = await api.readThreadTurnsPage(threadId);
+      if (!isCurrent()) return;
+      _agentDeltaBatcher.flush();
+      _taskReducer.mergeLatestItems(epoch, threadId, page.items,
+          readToken: readToken);
+      if (_selectedTaskId == threadId && _historyLoadState.taskId != threadId) {
+        final token = _historyLoadState.beginInitial(threadId);
+        _historyLoadState.complete(token, nextCursor: page.nextCursor);
+      }
+      notifyListeners();
+    } catch (exception) {
+      if (isCurrent()) {
+        debugPrint('Could not catch up selected task context: $exception');
+      }
+    }
   }
 
   Future<void> _catchUpTaskContext(
@@ -2784,30 +2880,14 @@ final class AppController extends ChangeNotifier {
     required int attempt,
     required int epoch,
     required String profileId,
-    bool readItems = true,
   }) async {
-    if (readItems) {
-      try {
-        _agentDeltaBatcher.flush();
-        final readToken = _taskReducer.captureItemsRead(epoch, threadId);
-        final page = await api.readThreadTurnsPage(threadId);
-        if (!_isCurrentSession(api, attempt, epoch, profileId)) return;
-        _agentDeltaBatcher.flush();
-        _taskReducer.mergeLatestItems(epoch, threadId, page.items,
-            readToken: readToken);
-        if (_selectedTaskId == threadId &&
-            _historyLoadState.taskId != threadId) {
-          final token = _historyLoadState.beginInitial(threadId);
-          _historyLoadState.complete(token, nextCursor: page.nextCursor);
-        }
-        notifyListeners();
-      } catch (exception) {
-        debugPrint('Could not catch up selected task context: $exception');
-      }
-    }
+    bool isCurrent() => _isCurrentSession(api, attempt, epoch, profileId);
+    await _catchUpTaskItems(threadId,
+        api: api, epoch: epoch, isCurrent: isCurrent);
+    if (!isCurrent()) return;
     try {
       final activeTurnId = await api.readActiveTurnId(threadId);
-      if (!_isCurrentSession(api, attempt, epoch, profileId)) return;
+      if (!isCurrent()) return;
       if (activeTurnId == null) {
         _activeTurnIds.remove(threadId);
       } else {
@@ -2822,6 +2902,7 @@ final class AppController extends ChangeNotifier {
   Future<void> _flushQueuedPrompt(String threadId) async {
     final operation = _messageOperations.tryAcquire(threadId);
     if (operation == null) return;
+    final attempt = _connectionAttempt;
     try {
       final pending = _messageQueue.peek(threadId);
       final task = _taskReducer.state.tasks[threadId];
@@ -2836,7 +2917,6 @@ final class AppController extends ChangeNotifier {
       var activeTurnChecked = false;
       {
         final api = _requireApi();
-        final attempt = _connectionAttempt;
         final epoch = _epoch;
         final profileId = _selectedHostId!;
         activeTurnId = await api.readActiveTurnId(threadId);
@@ -2863,8 +2943,10 @@ final class AppController extends ChangeNotifier {
         _unmarkQueuedMessageInFlight(threadId, pending.id);
       }
     } catch (exception) {
-      _error = _friendlyError(exception);
-      notifyListeners();
+      if (attempt == _connectionAttempt && isConnected) {
+        _error = _friendlyError(exception);
+        notifyListeners();
+      }
     } finally {
       _messageOperations.release(threadId, operation);
     }
@@ -3268,6 +3350,7 @@ final class AppController extends ChangeNotifier {
         _taskReducer.setServiceTier(epoch, threadId, settings.serviceTier);
       }
       _subscribedThreadIds = {..._subscribedThreadIds, threadId};
+      if (_selectedTaskId == threadId) notifyListeners();
     }();
     _pendingThreadSubscriptions[threadId] = operation;
     try {
@@ -3494,7 +3577,7 @@ final class AppController extends ChangeNotifier {
     cancelDownload();
     Diagnostics.record('connection.userDisconnect');
     _expediteReconnect = false;
-    _connectionAttempt++;
+    final attempt = ++_connectionAttempt;
     _openingAttempt?.cancel(StateError('User disconnected'));
     final stoppingKeepAlive = _setKeepAlive(false);
     _cancelHostKeyPrompt();
@@ -3514,15 +3597,17 @@ final class AppController extends ChangeNotifier {
     _agentDeltaBatcher.clear();
     _epoch = _taskReducer.beginConnection(clearTasks: false);
     _approvals = const [];
+    final clearingIntent =
+        _writeAutoConnectIntent(null).catchError((Object error) {
+      if (attempt == _connectionAttempt) {
+        _error = 'Disconnected, but could not clear auto-connect: $error';
+      }
+    });
     await _closeTransport(reason: 'user_disconnect');
     await _projectActivityWrite;
-    try {
-      await _writeAutoConnectIntent(null);
-    } catch (exception) {
-      _error = 'Disconnected, but could not clear auto-connect: $exception';
-    }
+    await clearingIntent;
     await stoppingKeepAlive;
-    notifyListeners();
+    if (attempt == _connectionAttempt) notifyListeners();
   }
 
   Future<void> _rememberAutoConnectHost(String profileId) async {
@@ -3555,6 +3640,8 @@ final class AppController extends ChangeNotifier {
 
   Future<void> _closeTransport(
       {String reason = 'connection_replaced_or_closed'}) async {
+    _isTaskListRefreshing = false;
+    _taskListRefreshError = null;
     _clearPrediction();
     // Results and completed attempts deduplicate across reconnects. A sample
     // still in flight on this transport can be retried on the new one.
@@ -3672,8 +3759,6 @@ String describeConnectionFailure(
           'connection: $detail',
     ConnectionStage.initialize =>
       'The Codex tunnel connected, but RPC initialization failed: $detail',
-    ConnectionStage.refresh =>
-      'Codex connected, but its task list could not be loaded: $detail',
   };
 }
 

@@ -198,8 +198,10 @@ final class T3AppController extends ChangeNotifier {
 
   String? _resumeEnvironmentId;
   T3ShellState _shellState = T3ShellState();
+  bool _isShellStale = false;
   String? _activeThreadId;
   T3ThreadStreamState _activeThreadState = const T3ThreadStreamState();
+  Object? _activeThreadError;
   Object? _historyLoad;
   int _threadRevision = 0;
 
@@ -215,8 +217,11 @@ final class T3AppController extends ChangeNotifier {
   T3ServerConfig? get serverConfig => _session?.config;
   Uri? get webUiBaseUrl => isConnected ? _session?.tunnel?.httpBaseUrl : null;
   T3ShellState get shellState => _shellState;
+  bool get isShellStale => _isShellStale;
+  bool get isRefreshingShell => _isShellStale && _session?.shell != null;
   String? get activeThreadId => _activeThreadId;
   T3ThreadStreamState get activeThreadState => _activeThreadState;
+  Object? get activeThreadError => _activeThreadError;
   bool get isLoadingOlderHistory => _historyLoad != null;
   bool get isDispatchingCommand => (_session?.commandsInFlight ?? 0) > 0;
   Object? get workspaceSaveError => _workspaceSaveError;
@@ -233,7 +238,10 @@ final class T3AppController extends ChangeNotifier {
 
   T3ProjectShell? projectById(String id) => shellState.projects[id];
 
-  List<T3ThreadShell> get recentThreads => shellState.threads.values
+  Iterable<T3ThreadShell> get _listedThreads =>
+      shellState.threads.values.where((thread) => thread.isListed);
+
+  List<T3ThreadShell> get recentThreads => _listedThreads
       .where((thread) =>
           thread.archivedAt == null &&
           projectById(thread.projectId)?.archivedAt == null)
@@ -241,9 +249,7 @@ final class T3AppController extends ChangeNotifier {
     ..sort(_compareThreads);
 
   List<T3ThreadShell> threadsForProject(String projectId) =>
-      shellState.threads.values
-          .where((thread) => thread.projectId == projectId)
-          .toList()
+      _listedThreads.where((thread) => thread.projectId == projectId).toList()
         ..sort(_compareThreads);
 
   Future<void> initialize() async {
@@ -554,7 +560,9 @@ final class T3AppController extends ChangeNotifier {
         final client = session.client = T3EffectRpcClient(channel);
         session.closeRpc = client.close;
         session.rpc = T3RpcService(client);
-        unawaited(client.done.then((_) => _rpcEnded(session)));
+        unawaited(client.closed.then((error) {
+          if (isConnected) _streamFailed(session, error);
+        }));
         await channel.ready;
       });
       session.config = await step(
@@ -562,20 +570,13 @@ final class T3AppController extends ChangeNotifier {
           () async =>
               T3ServerConfig.fromJson(await session.rpc.serverGetConfig()));
       await step(T3ConnectionStage.shell, () async {
-        final sequence = shellState.snapshotSequence;
-        session.shell = _listen(
-            session,
-            session.rpc.subscribeShell(
-              afterSequence: sequence < 0 ? null : sequence,
-            ),
-            (item) => _shellState = T3ShellReducer.apply(_shellState, item));
+        _subscribeShell(session);
         _subscribeThread(session);
         await portForwards.attach(profile.id, forward);
-        if (session.client!.isClosed) {
-          throw StateError('T3 WebSocket closed during subscription setup.');
-        }
       });
       _checkSession(session);
+      final client = session.client!;
+      if (client.isClosed) throw await client.closed;
       session.setup.dispose();
       _phase = T3ConnectionPhase.connected;
       _lastError = null;
@@ -715,16 +716,6 @@ final class T3AppController extends ChangeNotifier {
     });
   }
 
-  void _rpcEnded(_T3Session session) {
-    if (_session != session || !isConnected) return;
-    _streamFailed(
-        session,
-        const T3RpcTransportException(
-          reason: T3RpcTransportFailureReason.closed,
-          message: 'WebSocket disconnected',
-        ));
-  }
-
   void _streamFailed(_T3Session session, Object error) {
     if (_session != session) return;
     final stage = !isConnected
@@ -735,30 +726,92 @@ final class T3AppController extends ChangeNotifier {
     unawaited(_fail(session, stage, error));
   }
 
+  void retryShell() {
+    final session = _session;
+    if (!isConnected ||
+        session == null ||
+        !_isShellStale ||
+        session.shell != null ||
+        session.client!.isClosed) {
+      return;
+    }
+    session.shellRetriedAfter = null;
+    _subscribeShell(session);
+    _changed();
+  }
+
+  void _subscribeShell(_T3Session session) {
+    final sequence = _isShellStale ? -1 : _shellState.snapshotSequence;
+    session.shell = _listen(
+      session,
+      session.rpc.subscribeShell(afterSequence: sequence < 0 ? null : sequence),
+      (item) {
+        _shellState = T3ShellReducer.apply(_shellState, item);
+        // Repository enrichment uses the snapshot envelope without replacing the lists.
+        if (item['kind'] == 'snapshot' &&
+            item['resolvedRepositoryIdentityRoots'] == null) {
+          _isShellStale = false;
+        }
+      },
+      onFailure: (error) {
+        if (!_isShellBufferOverflow(error)) {
+          _streamFailed(session, error);
+          return;
+        }
+        // The RPC lifecycle handles shutdown, including a close racing overflow.
+        if (session.client!.isClosed) return;
+
+        final subscription = session.shell!;
+        session.shell = null;
+        unawaited(boundedConnectionCleanup('t3.shell', subscription.cancel));
+        final cursor = _shellState.snapshotSequence;
+        if (!_isShellStale &&
+            cursor >= 0 &&
+            session.shellRetriedAfter != cursor) {
+          session.shellRetriedAfter = cursor;
+          _subscribeShell(session);
+          return;
+        }
+        _isShellStale = true;
+        _changed();
+      },
+    );
+  }
+
   StreamSubscription<Map<String, Object?>> _listen(
-          _T3Session session,
-          Stream<Map<String, Object?>> stream,
-          void Function(Map<String, Object?>) apply) =>
-      stream.listen(
-          (item) {
-            if (_session != session) return;
-            try {
-              apply(item);
-              _changed();
-            } catch (error) {
-              _streamFailed(session, error);
-            }
-          },
-          onError: (Object error) => _streamFailed(session, error),
-          onDone: () {
-            if (session.client?.isClosed == false) {
-              _streamFailed(session, StateError('T3 subscription ended.'));
-            }
-          });
+    _T3Session session,
+    Stream<Map<String, Object?>> stream,
+    void Function(Map<String, Object?>) apply, {
+    required void Function(Object) onFailure,
+  }) {
+    void fail(Object error) {
+      if (_session != session) return;
+      onFailure(error);
+    }
+
+    return stream.listen(
+      (item) {
+        if (_session != session) return;
+        try {
+          apply(item);
+        } catch (error) {
+          fail(error);
+          return;
+        }
+        _changed();
+      },
+      onError: fail,
+      onDone: () {
+        if (session.client?.isClosed == false) {
+          fail(StateError('T3 subscription ended.'));
+        }
+      },
+    );
+  }
 
   Future<void> selectThread(String? threadId) async {
     final session = _requireConnection();
-    if (threadId == _activeThreadId) return;
+    if (threadId == _activeThreadId && _activeThreadError == null) return;
     final revision = ++_threadRevision;
     final cancellation = _resetActiveThread(threadId);
     _changed();
@@ -777,6 +830,7 @@ final class T3AppController extends ChangeNotifier {
   Future<void>? _resetActiveThread(String? threadId) {
     _activeThreadId = threadId;
     _activeThreadState = const T3ThreadStreamState();
+    _activeThreadError = null;
     _historyLoad = null;
     final session = _session;
     final cancellation = session?.thread?.cancel();
@@ -787,19 +841,44 @@ final class T3AppController extends ChangeNotifier {
   void _subscribeThread(_T3Session session) {
     final id = _activeThreadId;
     if (id == null) return;
-    final sequence = _activeThreadState.sequence;
+    final sequence =
+        _activeThreadError == null ? _activeThreadState.sequence : -1;
     session.thread = _listen(
-        session,
-        session.rpc
-            .subscribeThread(id, afterSequence: sequence < 0 ? null : sequence),
-        (item) => _activeThreadState =
-            T3ThreadReducer.apply(_activeThreadState, item));
+      session,
+      session.rpc
+          .subscribeThread(id, afterSequence: sequence < 0 ? null : sequence),
+      (item) {
+        final state = T3ThreadReducer.apply(_activeThreadState, item);
+        _activeThreadState = state;
+        _activeThreadError = null;
+      },
+      onFailure: (error) {
+        // The shell subscription and RPC lifecycle handle socket shutdown.
+        if (session.client?.isClosed != false) return;
+        final subscription = session.thread;
+        if (subscription == null) return;
+        session.thread = null;
+        final state = _activeThreadState;
+        _activeThreadState = T3ThreadStreamState(
+          projection: state.projection,
+          sequence: state.sequence,
+          hasMoreHistory: state.hasMoreHistory,
+          historyCursor: state.historyCursor,
+        );
+        _activeThreadError = error;
+        _historyLoad = null;
+        unawaited(boundedConnectionCleanup('t3.thread', subscription.cancel));
+        _changed();
+      },
+    );
   }
 
   Future<void> loadOlderHistory() async {
     final session = _requireConnection();
     final cursor = activeThreadState.historyCursor;
-    if (_historyLoad != null || cursor == null) return;
+    if (_activeThreadError != null || _historyLoad != null || cursor == null) {
+      return;
+    }
     final threadId = activeThreadId!;
     final load = _historyLoad = Object();
     _changed();
@@ -1087,8 +1166,10 @@ final class T3AppController extends ChangeNotifier {
   void _resetProjections() {
     _resumeEnvironmentId = null;
     _shellState = T3ShellState();
+    _isShellStale = false;
     _activeThreadId = null;
     _activeThreadState = const T3ThreadStreamState();
+    _activeThreadError = null;
   }
 
   void _changed() {
@@ -1117,8 +1198,20 @@ final class _T3Session {
   late final T3RpcService rpc;
   T3ServerConfig? config;
   StreamSubscription<Map<String, Object?>>? shell;
+  int? shellRetriedAfter;
   StreamSubscription<Map<String, Object?>>? thread;
 }
+
+// The server wraps live shell buffer overflow in the shell RPC's failure type.
+// Effect's Defect codec serializes the nested error with its name.
+bool _isShellBufferOverflow(Object error) => switch (error) {
+      T3RpcException(
+        errorTag: 'OrchestrationV2GetShellSnapshotError',
+        rawError: {'cause': {'name': 'LiveStreamBufferError'}},
+      ) =>
+        true,
+      _ => false,
+    };
 
 bool _serverNotRunning(Object error) =>
     error is T3DiscoveryException &&

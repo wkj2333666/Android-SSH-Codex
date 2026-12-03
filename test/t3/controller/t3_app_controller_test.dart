@@ -602,6 +602,191 @@ void main() {
     expect(c.shellState.threads, hasLength(3));
   });
 
+  _test('resumes an overflowing live shell on the existing SSH connection',
+      (h) async {
+    const shell = 'orchestration.subscribeShell';
+    const thread = 'orchestration.subscribeThread';
+    final c = h.controller;
+    await h.connect();
+    final socket = h.sockets.single;
+    socket.chunk(shell, [
+      _shellSnapshot,
+      {'kind': 'synchronized'},
+    ]);
+    await c.selectThread('thread-1');
+    socket.chunk(thread, [_threadSnapshot('thread-1')]);
+    await pumpEventQueue(times: 1);
+    final originalShell = socket.requestId(shell);
+    final originalThread = socket.requestId(thread);
+
+    socket.fail(shell, _shellBufferOverflow);
+    await pumpEventQueue(times: 1);
+
+    expect(socket.requestId(shell), isNot(originalShell));
+    expect(socket.payload(shell)['afterSequence'], 8);
+    expect(socket.requestId(thread), originalThread);
+    expect(c.activeThreadError, isNull);
+    expect(c.activeThreadState.projection?.thread.id, 'thread-1');
+    expect(c.phase, T3ConnectionPhase.connected);
+    expect(c.lastError, isNull);
+    expect(h.ssh.single.closeCalls, 0);
+    expect(h.tunnelCloses, 0);
+    expect(socket.closeCalls, 0);
+    expect(h.delays, isEmpty);
+
+    socket.chunk(shell, [
+      {
+        'kind': 'thread.updated',
+        'sequence': 9,
+        'location': 'active',
+        'thread': {..._thread('recent-thread'), 'title': 'Updated on desktop'},
+      },
+      {'kind': 'synchronized'},
+    ]);
+    socket.chunk(thread, [_turnUpdate]);
+    await pumpEventQueue(times: 1);
+    expect(c.shellState.threads['recent-thread']?.title, 'Updated on desktop');
+    expect(c.activeThreadState.sequence, 12);
+
+    socket.fail(shell, _shellBufferOverflow);
+    await pumpEventQueue(times: 1);
+    expect(socket.payload(shell)['afterSequence'], 9);
+    expect(c.phase, T3ConnectionPhase.connected);
+
+    await socket.drop();
+    await pumpEventQueue(times: 1);
+    expect(c.phase, T3ConnectionPhase.reconnecting);
+    expect(c.lastError?.stage, T3ConnectionStage.websocket);
+    expect(h.delays, [const Duration(seconds: 1)]);
+    expect(h.ssh.single.closeCalls, 1);
+    expect(h.tunnelCloses, 1);
+  });
+
+  _test('stops retrying a live shell overflow at the same sequence', (h) async {
+    const shell = 'orchestration.subscribeShell';
+    const thread = 'orchestration.subscribeThread';
+    final c = h.controller;
+    await h.connect();
+    final socket = h.sockets.single;
+    socket.chunk(shell, [_shellSnapshot]);
+    await c.selectThread('thread-1');
+    socket.chunk(thread, [_threadSnapshot('thread-1')]);
+    await pumpEventQueue(times: 1);
+    final originalThread = socket.requestId(thread);
+    final cachedThreads = c.shellState.threads;
+
+    socket.fail(shell, _shellBufferOverflow);
+    await pumpEventQueue(times: 1);
+    final retry = socket.requestId(shell);
+    socket.chunk(shell, [
+      {'kind': 'synchronized'},
+    ]);
+    socket.fail(shell, _shellBufferOverflow);
+    await pumpEventQueue(times: 1);
+
+    expect(socket.requestId(shell), retry);
+    expect(c.isShellStale, isTrue);
+    expect(c.isRefreshingShell, isFalse);
+    expect(c.shellState.threads, same(cachedThreads));
+    expect(c.phase, T3ConnectionPhase.connected);
+    expect(c.lastError, isNull);
+    expect(h.ssh.single.closeCalls, 0);
+    expect(h.tunnelCloses, 0);
+    expect(socket.closeCalls, 0);
+    expect(h.delays, isEmpty);
+
+    socket.chunk(thread, [_turnUpdate]);
+    await pumpEventQueue(times: 1);
+    expect(c.activeThreadState.sequence, 12);
+    expect(c.activeThreadError, isNull);
+
+    c.retryShell();
+    final refresh = socket.requestId(shell);
+    c.retryShell();
+    expect(refresh, isNot(retry));
+    expect(socket.requestId(shell), refresh);
+    expect(socket.payload(shell), isNot(contains('afterSequence')));
+    expect(c.isRefreshingShell, isTrue);
+    expect(c.shellState.threads, same(cachedThreads));
+
+    socket.fail(shell, _shellBufferOverflow);
+    await pumpEventQueue(times: 1);
+    expect(socket.requestId(shell), refresh);
+    expect(c.isShellStale, isTrue);
+    expect(c.isRefreshingShell, isFalse);
+
+    c.retryShell();
+    socket.chunk(shell, [
+      {
+        'kind': 'snapshot',
+        'snapshot': {
+          'schemaVersion': 2,
+          'snapshotSequence': 13,
+          'projects': [_project('project-1', 'Fresh Workspace')],
+          'threads': [_thread('new-thread')],
+          'archivedThreads': [],
+        },
+      },
+      {'kind': 'synchronized'},
+    ]);
+    await pumpEventQueue(times: 1);
+    expect(c.isShellStale, isFalse);
+    expect(c.isRefreshingShell, isFalse);
+    expect(c.shellState.threads.keys, ['new-thread']);
+    expect(c.projects.single.title, 'Fresh Workspace');
+    expect(c.activeThreadId, 'thread-1');
+    expect(c.activeThreadState.sequence, 12);
+    expect(socket.requestId(thread), originalThread);
+  });
+
+  _test('handles overflow during shell setup before the first snapshot',
+      (h) async {
+    const shell = 'orchestration.subscribeShell';
+    final c = h.controller;
+    h.initialShellError = _shellBufferOverflow;
+    await h.connect();
+
+    final socket = h.sockets.single;
+    expect(c.phase, T3ConnectionPhase.connected);
+    expect(c.shellState.snapshotSequence, -1);
+    expect(c.isShellStale, isTrue);
+    expect(c.isRefreshingShell, isFalse);
+    expect(h.events.where((event) => event == shell), [shell]);
+    expect(h.delays, isEmpty);
+
+    await socket.drop();
+    await pumpEventQueue(times: 1);
+    expect(c.phase, T3ConnectionPhase.reconnecting);
+    expect(c.lastError?.stage, T3ConnectionStage.websocket);
+    expect(h.delays, [const Duration(seconds: 1)]);
+
+    h.initialShellError = null;
+    await h.fireRetry();
+    expect(c.phase, T3ConnectionPhase.connected);
+    expect(c.isRefreshingShell, isTrue);
+    expect(h.sockets.last.payload(shell), isNot(contains('afterSequence')));
+    h.sockets.last.chunk(shell, [_shellSnapshot]);
+    await pumpEventQueue(times: 1);
+    expect(c.isShellStale, isFalse);
+  });
+
+  _test('reports WebSocket protocol defects while the shell is stale',
+      (h) async {
+    h.initialShellError = _shellBufferOverflow;
+    await h.connect();
+    expect(h.controller.isShellStale, isTrue);
+
+    h.sockets.single.receive({'_tag': 'Defect', 'defect': 'server failed'});
+    await pumpEventQueue(times: 1);
+
+    expect(h.controller.phase, T3ConnectionPhase.disconnected);
+    expect(
+        h.controller.lastError?.rawError,
+        isA<T3RpcTransportException>().having((error) => error.reason, 'reason',
+            T3RpcTransportFailureReason.serverDefect));
+    expect(h.delays, isEmpty);
+  });
+
   _test('looks up projects and sorts recent active threads across projects',
       (h) async {
     final c = h.controller;
@@ -893,6 +1078,126 @@ void main() {
     expect(h.tunnelCloses, 0);
   });
 
+  _test('a malformed thread snapshot leaves the shell and other threads usable',
+      (h) async {
+    const subscription = 'orchestration.subscribeThread';
+    const shell = 'orchestration.subscribeShell';
+    const imported = 'import:codex:fixture';
+    final c = h.controller;
+    await h.connect();
+    final socket = h.sockets.single;
+    socket.chunk(shell, [_shellSnapshot]);
+    await c.selectThread(imported);
+    final request = socket.requestId(subscription);
+    socket.chunk(subscription, [
+      {..._threadSnapshot(imported), 'projection': null},
+      _threadSnapshot(imported),
+    ]);
+    await pumpEventQueue(times: 1);
+
+    expect(c.activeThreadError, isA<T3SchemaException>());
+    expect(c.activeThreadState.projection, isNull);
+    expect(c.activeThreadId, imported);
+    expect(c.isConnected, isTrue);
+    expect(c.lastError, isNull);
+    expect(socket.closeCalls, 0);
+    expect(h.ssh.single.closeCalls, 0);
+    expect(h.tunnelCloses, 0);
+    expect(socket.sent,
+        contains(equals({'_tag': 'Interrupt', 'requestId': request})));
+    socket.chunk(shell, [
+      _shellEnrichment,
+      {'kind': 'synchronized'}
+    ]);
+    await pumpEventQueue(times: 1);
+    expect(c.shellState.isSynchronized, isTrue);
+    expect(c.projectById('project-1')?.title, 'Updated Workspace');
+
+    await c.selectThread('thread-1');
+    expect(c.activeThreadError, isNull);
+    socket.chunk(subscription, [_threadSnapshot('thread-1')]);
+    await pumpEventQueue(times: 1);
+    expect(c.activeThreadState.projection?.thread.id, 'thread-1');
+    await c.selectThread(imported);
+    socket.chunk(subscription, [_threadSnapshot(imported)]);
+    await pumpEventQueue(times: 1);
+    expect(c.activeThreadState.projection?.thread.id, imported);
+    expect(c.activeThreadError, isNull);
+    expect(h.sockets, [socket]);
+  });
+
+  _test(
+      'retrying a failed live thread gets a fresh snapshot on the same socket',
+      (h) async {
+    const subscription = 'orchestration.subscribeThread';
+    final c = h.controller;
+    await h.connect();
+    await c.selectThread('thread-1');
+    final socket = h.sockets.single;
+    final request = socket.requestId(subscription);
+    socket.chunk(subscription, [
+      _threadSnapshot('thread-1'),
+      {'kind': 'synchronized'},
+      _turnUpdate,
+    ]);
+    await pumpEventQueue(times: 1);
+    final projection = c.activeThreadState.projection;
+    expect(c.activeThreadState.isSynchronized, isTrue);
+    socket.chunk(subscription, [
+      {'kind': 'event', 'sequence': 13, 'event': <String, Object?>{}},
+    ]);
+    await pumpEventQueue(times: 1);
+
+    expect(c.activeThreadError, isA<T3SchemaException>());
+    expect(c.activeThreadState.projection, same(projection));
+    expect(c.activeThreadState.sequence, 12);
+    expect(c.activeThreadState.isSynchronized, isFalse);
+    expect(c.isConnected, isTrue);
+    await c.selectThread('thread-1');
+    expect(socket.requestId(subscription), isNot(request));
+    expect(socket.payload(subscription), isNot(contains('afterSequence')));
+    expect(c.activeThreadError, isNull);
+    socket.chunk(subscription, [
+      _threadSnapshot('thread-1'),
+      {'kind': 'synchronized'},
+    ]);
+    await pumpEventQueue(times: 1);
+    expect(c.activeThreadState.projection?.thread.id, 'thread-1');
+    expect(c.activeThreadState.isSynchronized, isTrue);
+    expect(h.sockets, [socket]);
+  });
+
+  for (final unexpectedEnd in [false, true]) {
+    _test(
+        unexpectedEnd
+            ? 'a thread stream ending is local to the active thread'
+            : 'a thread projection RPC failure is local to the active thread',
+        (h) async {
+      const subscription = 'orchestration.subscribeThread';
+      final c = h.controller;
+      await h.connect();
+      await c.selectThread('thread-1');
+      final socket = h.sockets.single;
+      if (unexpectedEnd) {
+        socket.succeed(subscription);
+      } else {
+        socket.fail(subscription, {
+          '_tag': 'OrchestrationV2GetThreadProjectionError',
+          'message': 'Failed to load thread projection',
+        });
+      }
+      await pumpEventQueue(times: 1);
+      expect(c.activeThreadError,
+          unexpectedEnd ? isA<StateError>() : isA<T3RpcException>());
+      expect(c.activeThreadId, 'thread-1');
+      expect(c.isConnected, isTrue);
+      expect(c.lastError, isNull);
+      expect(socket.closeCalls, 0);
+      c.clearActiveThread();
+      expect(c.activeThreadError, isNull);
+    });
+  }
+
   _test('clears the active thread, cancels its stream and invalidates old work',
       (h) async {
     final c = h.controller;
@@ -1123,7 +1428,11 @@ void main() {
   });
 
   _test('preserves a shell authorization failure during setup', (h) async {
-    h.rejectShell = true;
+    h.initialShellError = {
+      '_tag': 'EnvironmentAuthorizationError',
+      'message': 'Missing shell permission',
+      'requiredScope': 'orchestration:read',
+    };
 
     await h.connect();
 
@@ -1252,7 +1561,7 @@ final class _Harness {
       webSocketOpener: (uri) {
         events.add('websocket');
         wsUri = uri;
-        final socket = _Socket(events, config, rejectShell: rejectShell);
+        final socket = _Socket(events, config, initialShellError);
         sockets.add(socket);
         return socket;
       },
@@ -1300,7 +1609,7 @@ final class _Harness {
   Object? sshError;
   Object? descriptorError;
   Map<String, Object?> config = _config;
-  bool rejectShell = false;
+  Map<String, Object?>? initialShellError;
   bool remoteRunning = true;
   int starts = 0;
   int pairings = 0;
@@ -1520,10 +1829,10 @@ final class _Ssh extends Fake implements SSHClient {
 }
 
 final class _Socket extends Fake implements WebSocketChannel {
-  _Socket(this.events, this.config, {required this.rejectShell});
+  _Socket(this.events, this.config, this.initialShellError);
   final List<String> events;
   final Map<String, Object?> config;
-  final bool rejectShell;
+  final Map<String, Object?>? initialShellError;
   final _incoming = StreamController<Object?>();
   final sent = <Map<String, Object?>>[];
   int closeCalls = 0;
@@ -1587,13 +1896,11 @@ final class _Sink extends Fake implements WebSocketSink {
     if (frame['_tag'] != 'Request') return;
     final tag = frame['tag'] as String;
     socket.events.add(tag);
-    if (tag == 'orchestration.subscribeShell' && socket.rejectShell) {
-      socket.fail(tag, {
-        '_tag': 'EnvironmentAuthorizationError',
-        'message': 'Missing shell permission',
-        'requiredScope': 'orchestration:read',
-      });
-      return;
+    if (tag == 'orchestration.subscribeShell') {
+      if (socket.initialShellError case final error?) {
+        socket.fail(tag, error);
+        return;
+      }
     }
     final result = switch (tag) {
       'server.getConfig' => socket.config,
@@ -1686,6 +1993,16 @@ final _shellEnrichment = <String, Object?>{
     'projects': [_project('project-1', 'Updated Workspace')],
     'threads': [],
     'archivedThreads': [],
+  },
+};
+
+const _shellBufferOverflow = <String, Object?>{
+  '_tag': 'OrchestrationV2GetShellSnapshotError',
+  'message': 'Failed while streaming the application shell',
+  'cause': {
+    'name': 'LiveStreamBufferError',
+    'message':
+        'The live event buffer is full. Resume from the last received sequence.',
   },
 };
 

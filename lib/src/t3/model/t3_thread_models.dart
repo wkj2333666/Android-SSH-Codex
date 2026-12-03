@@ -29,8 +29,9 @@ final class T3RuntimeRequest {
     final wire = T3Wire(json, 'RuntimeRequest');
     final status = wire.literal(
         'status', T3RuntimeRequestStatus.values.map((value) => value.name));
-    final decision = wire.optional<String>('decision');
-    final answers = wire.optional<Map<String, Object?>>('answers');
+    final decision = wire.nullable<String>('decision', optional: true);
+    final answers =
+        wire.nullable<Map<String, Object?>>('answers', optional: true);
     return T3RuntimeRequest._(
       id: wire.id('id'),
       nodeId: wire.id('nodeId'),
@@ -51,7 +52,7 @@ final class T3RuntimeRequest {
               wire.literal('decision',
                   T3ApprovalDecision.values.map((value) => value.name)),
             ),
-      feedback: wire.optional<String>('feedback'),
+      feedback: wire.nullable<String>('feedback', optional: true),
       answers: answers == null ? null : T3Wire.freezeObject(answers),
       createdAt: wire.date('createdAt'),
       resolvedAt: wire.nullableDate('resolvedAt'),
@@ -102,7 +103,7 @@ final class T3Run {
           T3ModelSelection.fromJson(wire.object('modelSelection').json),
       userMessageId: wire.nullable<String>('userMessageId', optional: true),
       queuePosition: queuePosition,
-      queueHeld: wire.optional<bool>('queueHeld') ?? false,
+      queueHeld: wire.nullable<bool>('queueHeld', optional: true) ?? false,
       requestedAt: wire.date('requestedAt'),
       startedAt: wire.nullableDate('startedAt'),
       completedAt: wire.nullableDate('completedAt'),

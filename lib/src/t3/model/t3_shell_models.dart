@@ -77,6 +77,7 @@ final class T3ThreadShell {
     this.activeRunStatus,
     this.pendingRequestCount = 0,
     this.unread = false,
+    this.isListed = true,
   });
 
   factory T3ThreadShell.fromJson(Map<String, Object?> json) {
@@ -160,7 +161,16 @@ final class T3ThreadShell {
         activeRunStatus: activeRunStatus,
         pendingRequestCount: pendingRequestCount,
         unread: unread,
+        isListed: _isListedLineage(
+          wire.nullable<Map<String, Object?>>('lineage', optional: true),
+        ),
       );
+
+  // Mirrors T3 Desktop's isListedThreadLineage.
+  static bool _isListedLineage(Map<String, Object?>? lineage) =>
+      lineage?['relationshipToParent'] != 'subagent' &&
+      lineage?['sideChat'] != true &&
+      lineage?['workflowStep'] != true;
 
   final String id;
   final String projectId;
@@ -179,4 +189,5 @@ final class T3ThreadShell {
   final T3RunStatus? activeRunStatus;
   final int pendingRequestCount;
   final bool unread;
+  final bool isListed;
 }

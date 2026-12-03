@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../app_controller.dart';
@@ -89,6 +91,8 @@ class _TaskList extends StatelessWidget {
         connected: controller.isConnected,
         initialMode: initialMode,
         connectionPhase: controller.connectionPhase,
+        refreshing: controller.isTaskListRefreshing,
+        refreshError: controller.taskListRefreshError,
         unassignedExpanded: controller.unassignedExpanded,
         hasMoreProjectTasks: controller.hasMoreProjectTasks,
         hasMoreRecentTasks: controller.hasMoreRecentTasks,
@@ -336,6 +340,8 @@ final class TaskListPaneModel {
     this.initialMode = TaskListMode.projects,
     this.selectedTaskId,
     this.connectionPhase = RemoteConnectionPhase.disconnected,
+    this.refreshing = false,
+    this.refreshError,
     this.unassignedExpanded = false,
     this.hasMoreProjectTasks = false,
     this.hasMoreRecentTasks = false,
@@ -354,6 +360,8 @@ final class TaskListPaneModel {
   final bool connected;
   final TaskListMode initialMode;
   final RemoteConnectionPhase connectionPhase;
+  final bool refreshing;
+  final String? refreshError;
   final bool unassignedExpanded;
   final bool hasMoreProjectTasks;
   final bool hasMoreRecentTasks;
@@ -411,15 +419,38 @@ class TaskListPane extends StatefulWidget {
 class _TaskListPaneState extends State<TaskListPane> {
   final _search = TextEditingController();
   late TaskListMode _mode;
+  Timer? _refreshProgressTimer;
+  bool _showRefreshProgress = false;
 
   @override
   void initState() {
     super.initState();
     _mode = widget.model.initialMode;
+    _updateRefreshProgress();
+  }
+
+  @override
+  void didUpdateWidget(covariant TaskListPane oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.model.refreshing != widget.model.refreshing ||
+        oldWidget.model.connected != widget.model.connected) {
+      _updateRefreshProgress();
+    }
+  }
+
+  void _updateRefreshProgress() {
+    _refreshProgressTimer?.cancel();
+    _showRefreshProgress = false;
+    if (widget.model.connected && widget.model.refreshing) {
+      _refreshProgressTimer = Timer(const Duration(milliseconds: 300), () {
+        setState(() => _showRefreshProgress = true);
+      });
+    }
   }
 
   @override
   void dispose() {
+    _refreshProgressTimer?.cancel();
     _search.dispose();
     super.dispose();
   }
@@ -431,8 +462,12 @@ class _TaskListPaneState extends State<TaskListPane> {
     final projectTasks = _filtered(model.projectTasks);
     final recentTasks = _filtered(model.recentTasks);
     final unassignedTasks = _filtered(model.unassignedTasks);
+    final refreshError = model.refreshError;
+    final showEmpty = !model.refreshing && refreshError == null;
     final canShowTasks = model.connected ||
         model.connectionPhase == RemoteConnectionPhase.reconnecting ||
+        model.refreshing ||
+        refreshError != null ||
         model.projects.isNotEmpty ||
         model.projectTasks.isNotEmpty ||
         model.recentTasks.isNotEmpty ||
@@ -446,15 +481,19 @@ class _TaskListPaneState extends State<TaskListPane> {
             title: 'Recent tasks',
             subtitle: 'Newest activity first',
           ),
-          if (recentTasks.isEmpty)
-            const WorkspaceEmptySection(message: 'No recent tasks')
-          else
+          if (recentTasks.isNotEmpty)
             for (final task in recentTasks)
               _TaskRow(
                 task: task,
                 selected: model.selectedTaskId == task.id,
                 onTap: () => widget.onTaskSelected?.call(task.id),
-              ),
+              )
+          else if (model.recentTasks.isNotEmpty)
+            const WorkspaceEmptySection(message: 'No matching tasks')
+          else if (model.refreshing || model.loadingRecentTasks)
+            const WorkspaceEmptySection(message: 'Loading recent tasks…')
+          else if (showEmpty)
+            const WorkspaceEmptySection(message: 'No recent tasks'),
           if (model.hasMoreRecentTasks || model.loadingRecentTasks)
             _LoadMoreButton(
               key: const Key('load-more-recent'),
@@ -462,14 +501,28 @@ class _TaskListPaneState extends State<TaskListPane> {
               onPressed: model.connected ? widget.onLoadMoreRecentTasks : null,
             ),
         ] else ...[
-          if (project == null)
-            const _NoProjectSelected()
-          else ...[
+          if (project == null) ...[
+            if (model.projects.isEmpty && model.refreshing)
+              const WorkspaceEmptySection(message: 'Loading projects…')
+            else if (model.projects.isNotEmpty || showEmpty)
+              const _NoProjectSelected(),
+          ] else ...[
             WorkspaceSectionHeader(
               title: project.name,
               subtitle: project.cwd,
             ),
-            if (projectTasks.isEmpty && model.loadingProjectPage)
+            if (projectTasks.isNotEmpty)
+              for (final task in projectTasks)
+                _TaskRow(
+                  task: task,
+                  selected: model.selectedTaskId == task.id,
+                  onTap: () => widget.onTaskSelected?.call(task.id),
+                )
+            else if (model.projectTasks.isNotEmpty)
+              const WorkspaceEmptySection(message: 'No matching tasks')
+            else if (model.refreshing)
+              const WorkspaceEmptySection(message: 'Loading project tasks…')
+            else if (model.loadingProjectPage)
               const Padding(
                 padding: EdgeInsets.all(24),
                 child: Center(
@@ -478,21 +531,14 @@ class _TaskListPaneState extends State<TaskListPane> {
                   ),
                 ),
               )
-            else if (projectTasks.isEmpty)
+            else if (showEmpty)
               WorkspaceEmptySection(
                 message: model.hasMoreProjectTasks
                     ? 'No tasks loaded'
                     : 'No tasks in this project',
-              )
-            else
-              for (final task in projectTasks)
-                _TaskRow(
-                  task: task,
-                  selected: model.selectedTaskId == task.id,
-                  onTap: () => widget.onTaskSelected?.call(task.id),
-                ),
+              ),
             if (model.hasMoreProjectTasks ||
-                (projectTasks.isNotEmpty && model.loadingProjectPage))
+                (model.projectTasks.isNotEmpty && model.loadingProjectPage))
               _LoadMoreButton(
                 key: const Key('load-more-project'),
                 loading: model.loadingProjectPage,
@@ -506,22 +552,27 @@ class _TaskListPaneState extends State<TaskListPane> {
             initiallyExpanded: model.unassignedExpanded,
             leading: const Icon(Icons.inbox_outlined),
             title: const Text('Unassigned'),
-            subtitle: Text(
-              '${model.unassignedTasks.length} recent tasks',
-            ),
+            subtitle: model.unassignedTasks.isNotEmpty || showEmpty
+                ? Text('${model.unassignedTasks.length} recent tasks')
+                : null,
             onExpansionChanged: (_) => widget.onToggleUnassigned?.call(),
             children: [
-              if (unassignedTasks.isEmpty)
-                const WorkspaceEmptySection(
-                  message: 'No unassigned tasks in recent history',
-                )
-              else
+              if (unassignedTasks.isNotEmpty)
                 for (final task in unassignedTasks)
                   _TaskRow(
                     task: task,
                     selected: model.selectedTaskId == task.id,
                     onTap: () => widget.onTaskSelected?.call(task.id),
-                  ),
+                  )
+              else if (model.unassignedTasks.isNotEmpty)
+                const WorkspaceEmptySection(message: 'No matching tasks')
+              else if (model.refreshing || model.loadingUnassignedPage)
+                const WorkspaceEmptySection(
+                    message: 'Loading unassigned tasks…')
+              else if (showEmpty)
+                const WorkspaceEmptySection(
+                  message: 'No unassigned tasks in recent history',
+                ),
               if (model.hasMoreUnassignedTasks || model.loadingUnassignedPage)
                 _LoadMoreButton(
                   key: const Key('load-more-unassigned'),
@@ -595,8 +646,45 @@ class _TaskListPaneState extends State<TaskListPane> {
       ],
       search: _search,
       onSearchChanged: (_) => setState(() {}),
+      notices: [
+        SizedBox(
+          height: 2,
+          child: _showRefreshProgress
+              ? const LinearProgressIndicator(
+                  key: Key('task-list-refresh-progress'),
+                  semanticsLabel: 'Refreshing tasks',
+                )
+              : null,
+        ),
+        if (refreshError != null)
+          Material(
+            key: const Key('task-list-refresh-error'),
+            color: Theme.of(context).colorScheme.errorContainer,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Could not refresh tasks. $refreshError',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  TextButton(
+                    onPressed:
+                        model.connected && !model.refreshing ? refresh : null,
+                    child: const Text('Retry'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+      ],
       body: !canShowTasks
-          ? const _ConnectPrompt()
+          ? model.connectionPhase == RemoteConnectionPhase.connecting
+              ? const SizedBox.shrink()
+              : const _ConnectPrompt()
           : refresh == null
               ? list
               : RefreshIndicator(

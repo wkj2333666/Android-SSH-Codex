@@ -1,7 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:android_ssh_codex/src/app.dart';
 import 'package:android_ssh_codex/src/app_controller.dart';
 import 'package:android_ssh_codex/src/projects/remote_project.dart';
+import 'package:android_ssh_codex/src/protocol/json_rpc_client.dart';
+import 'package:android_ssh_codex/src/protocol/rpc_transport.dart';
 import 'package:android_ssh_codex/src/tasks/task_reducer.dart';
 import 'package:android_ssh_codex/src/ui/task_view.dart';
 import 'package:android_ssh_codex/src/ui/tasks_view.dart';
@@ -131,6 +135,162 @@ void main() {
 
     expect(find.text('No tasks in this project'), findsNothing);
     expect(find.byKey(const Key('project-head-progress')), findsOneWidget);
+  });
+
+  testWidgets('an empty workspace distinguishes loading, failure, and empty',
+      (tester) async {
+    Future<void> pumpList({
+      bool refreshing = false,
+      String? refreshError,
+      RemoteProject? selectedProject,
+    }) =>
+        tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+            body: TaskListPane(
+              model: TaskListPaneModel(
+                projects: [if (selectedProject != null) selectedProject],
+                selectedProjectId: selectedProject?.id,
+                projectTasks: const [],
+                unassignedTasks: const [],
+                connected: true,
+                connectionPhase: RemoteConnectionPhase.connected,
+                refreshing: refreshing,
+                refreshError: refreshError,
+              ),
+            ),
+          ),
+        ));
+
+    await pumpList(refreshing: true);
+    expect(find.text('Loading projects…'), findsOneWidget);
+    expect(find.text('Add or select a project to organize its tasks.'),
+        findsNothing);
+
+    await pumpList(refreshing: true, selectedProject: project);
+    expect(find.text('Loading project tasks…'), findsOneWidget);
+    expect(find.text('No tasks in this project'), findsNothing);
+
+    await tester.tap(find.text('Tasks'));
+    await tester.pump();
+    expect(find.text('Loading recent tasks…'), findsOneWidget);
+    expect(find.text('No recent tasks'), findsNothing);
+
+    await pumpList(refreshError: 'List unavailable');
+    expect(find.byKey(const Key('task-list-refresh-error')), findsOneWidget);
+    expect(find.text('Loading recent tasks…'), findsNothing);
+    expect(find.text('No recent tasks'), findsNothing);
+
+    await pumpList();
+    expect(find.text('No recent tasks'), findsOneWidget);
+    expect(find.byKey(const Key('task-list-refresh-error')), findsNothing);
+  });
+
+  testWidgets('cached project tasks stay selectable during reconnect',
+      (tester) async {
+    String? selected;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: TaskListPane(
+          model: TaskListPaneModel(
+            projects: const [project],
+            selectedProjectId: project.id,
+            projectTasks: [task('cached', 'Cached project task', project.cwd)],
+            unassignedTasks: const [],
+            connected: false,
+            connectionPhase: RemoteConnectionPhase.reconnecting,
+            refreshing: true,
+          ),
+          onTaskSelected: (id) => selected = id,
+        ),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('Connecting'), findsOneWidget);
+    expect(find.byKey(const Key('task-list-refresh-progress')), findsNothing);
+    await tester.tap(find.text('Cached project task'));
+    expect(selected, 'cached');
+  });
+
+  testWidgets('list refresh preserves ready workspace and composer on retry',
+      (tester) async {
+    tester.view.physicalSize = const Size(1200, 700);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final transport = _TaskListTransport();
+    final rpc = JsonRpcClient(transport)..start();
+    final controller = AppController.connectedForTesting(
+      rpc: rpc,
+      cachedTasks: [
+        TaskSnapshot(
+          id: 'cached',
+          title: 'Cached task',
+          status: TaskStatus.completed,
+          cwd: '',
+          updatedAt: DateTime.utc(2026, 8, 1),
+          items: const [],
+        ),
+      ],
+    )..selectSection(AppSection.tasks);
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(AndroidSshCodexApp(controller: controller));
+    await tester.tap(find.text('Tasks'));
+    await tester.pumpAndSettle();
+
+    final progress = find.byKey(const Key('task-list-refresh-progress'));
+    final refresh = find.byTooltip('Refresh tasks');
+    final cachedRow = find.text('Cached task');
+    final rowPosition = tester.getTopLeft(cachedRow);
+
+    transport.holdNextTaskList = true;
+    await tester.tap(refresh);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(progress, findsNothing);
+    transport.completeTaskList();
+    await tester.pumpAndSettle();
+    expect(progress, findsNothing);
+
+    transport.holdNextTaskList = true;
+    await tester.tap(refresh);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(progress, findsOneWidget);
+    expect(find.text('Connected'), findsOneWidget);
+    expect(tester.getTopLeft(cachedRow), rowPosition);
+
+    await tester.tap(cachedRow);
+    await tester.pump();
+    expect(controller.selectedTaskId, 'cached');
+    final composer = find.descendant(
+      of: find.byType(TaskView),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(composer, 'Draft while refreshing');
+    transport.completeTaskList(error: 'List unavailable');
+    await tester.pumpAndSettle();
+
+    final listError = find.byKey(const Key('task-list-refresh-error'));
+    final notice = find.descendant(
+      of: listError,
+      matching: find.textContaining('List unavailable'),
+    );
+    expect(notice, findsOneWidget);
+    expect(find.text('Connected'), findsOneWidget);
+    expect(controller.error, isNull);
+    expect(progress, findsNothing);
+
+    transport.holdNextTaskList = true;
+    await tester.tap(find.text('Retry'));
+    await tester.pump();
+    transport.completeTaskList();
+    await tester.pumpAndSettle();
+
+    expect(listError, findsNothing);
+    expect(controller.selectedTaskId, 'cached');
+    expect(tester.widget<TextField>(composer).controller!.text,
+        'Draft while refreshing');
+    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('tasks mode shows all recent tasks without project chrome',
@@ -792,6 +952,55 @@ void main() {
     const messages = [QueuedTaskMessage(id: 'queued-1', text: 'Continue')];
     expect(visibleQueuedMessages(messages, const {}), messages);
   });
+}
+
+class _TaskListTransport implements RpcTransport {
+  final _incoming = StreamController<String>();
+  bool holdNextTaskList = false;
+  int? _pendingTaskListId;
+
+  @override
+  Stream<String> get messages => _incoming.stream;
+
+  @override
+  void send(String message) {
+    final request = jsonDecode(message) as Map<String, dynamic>;
+    final id = request['id'] as int?;
+    if (id == null) return;
+    switch (request['method']) {
+      case 'thread/list' when holdNextTaskList:
+        holdNextTaskList = false;
+        _pendingTaskListId = id;
+      case 'thread/read':
+        _reply(id, {
+          'thread': {
+            'status': {'type': 'notLoaded'},
+          },
+        });
+      default:
+        _reply(id, {'data': []});
+    }
+  }
+
+  void completeTaskList({String? error}) {
+    final id = _pendingTaskListId!;
+    _pendingTaskListId = null;
+    if (error == null) {
+      _reply(id, {'data': []});
+    } else {
+      _incoming.add(jsonEncode({
+        'id': id,
+        'error': {'code': -32000, 'message': error},
+      }));
+    }
+  }
+
+  void _reply(int id, Map<String, dynamic> result) {
+    _incoming.add(jsonEncode({'id': id, 'result': result}));
+  }
+
+  @override
+  Future<void> close() => _incoming.close();
 }
 
 List<TaskItem> longTimelineItems() {

@@ -166,7 +166,7 @@ void main() {
     await expectLater(response, throwsA(isA<RpcDisconnectedException>()));
   });
 
-  test('a timed out request leaves the transport usable', () async {
+  test('a timed out resume leaves the transport usable', () async {
     await client.close();
     transport = FakeTransport();
     client = JsonRpcClient(
@@ -174,13 +174,14 @@ void main() {
       requestTimeout: const Duration(milliseconds: 10),
     )..start();
 
-    final response = client.request('thread/turns/list', {'threadId': 'one'});
+    final response = client
+        .request('thread/resume', {'threadId': 'one', 'excludeTurns': true});
 
     await expectLater(
       response,
       throwsA(
         isA<RpcTimeoutException>()
-            .having((error) => error.method, 'method', 'thread/turns/list'),
+            .having((error) => error.method, 'method', 'thread/resume'),
       ),
     );
 

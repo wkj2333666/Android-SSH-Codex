@@ -284,6 +284,7 @@ final class TaskHistoryPageToken {
 
 final class TaskHistoryLoadState {
   var _generation = 0;
+  int? _initialGeneration;
   String? _taskId;
   String? _nextCursor;
   bool _isInitialLoading = false;
@@ -301,6 +302,7 @@ final class TaskHistoryLoadState {
 
   TaskHistoryPageToken beginInitial(String taskId) {
     _generation++;
+    _initialGeneration = _generation;
     _taskId = taskId;
     _nextCursor = null;
     _isInitialLoading = true;
@@ -366,6 +368,7 @@ final class TaskHistoryLoadState {
   void cancelPending() {
     if (_isInitialLoading) _taskId = null;
     _generation++;
+    _initialGeneration = null;
     _isInitialLoading = false;
     _isLoadingOlder = false;
     _initialError = null;
@@ -374,12 +377,22 @@ final class TaskHistoryLoadState {
 
   void clear() {
     _generation++;
+    _initialGeneration = null;
     _taskId = null;
     _nextCursor = null;
     _isInitialLoading = false;
     _isLoadingOlder = false;
     _initialError = null;
     _olderError = null;
+  }
+
+  bool isCurrentInitial(TaskHistoryPageToken token) =>
+      token.isInitial &&
+      token.generation == _initialGeneration &&
+      token.taskId == _taskId;
+
+  void reportLiveError(TaskHistoryPageToken token, String error) {
+    if (isCurrentInitial(token)) _initialError = error;
   }
 
   bool _accepts(TaskHistoryPageToken token) =>
