@@ -141,6 +141,7 @@ final class PendingApproval {
 final class CodexRemoteApi {
   final _mcpCatalog =
       <String, ({DateTime expires, Future<List<RemoteMcpServer>> load})>{};
+  final _turnPagedThreads = <String>{};
   CodexRemoteApi(this._rpc);
 
   final JsonRpcClient _rpc;
@@ -182,6 +183,8 @@ final class CodexRemoteApi {
     bool archived = false,
     bool? isPinned,
   }) async {
+    // The default source filter selects interactive threads. Filter any
+    // child rows the server returns without imposing a client allowlist.
     final result = _map(await _rpc.request('thread/list', {
       'limit': 20,
       'archived': archived,
@@ -197,10 +200,16 @@ final class CodexRemoteApi {
     final data = result['data'] as List<dynamic>? ?? const [];
     return RemoteTaskPage(
       tasks: List.unmodifiable(
-        data.map((item) => parseThread(_map(item))),
+        data.map(_map).where(_isTopLevelThread).map(parseThread),
       ),
       nextCursor: result['nextCursor'] as String?,
     );
+  }
+
+  static bool _isTopLevelThread(Map<String, dynamic> thread) {
+    final parent = thread['parentThreadId'];
+    return (parent is! String || parent.isEmpty) &&
+        !_map(thread['source']).containsKey('subAgent');
   }
 
   Future<List<RemoteProject>> readProjects(String hostId) async {
@@ -322,20 +331,12 @@ final class CodexRemoteApi {
     return loaded;
   }
 
-  Future<TaskSnapshot> readThread(String threadId) async {
-    final result = _map(await _rpc.request('thread/read', {
-      'threadId': threadId,
-      'includeTurns': true,
-    }));
-    return parseThread(_map(result['thread']));
-  }
+  Future<TaskSnapshot> readThread(String threadId,
+          {bool includeTurns = true}) async =>
+      parseThread(await _readThreadData(threadId, includeTurns: includeTurns));
 
   Future<RemoteSubagentDetails> readSubagentDetails(String threadId) async {
-    final result = _map(await _rpc.request('thread/read', {
-      'threadId': threadId,
-      'includeTurns': false,
-    }));
-    final thread = _map(result['thread']);
+    final thread = await _readThreadData(threadId);
     final source = _map(_map(thread['source'])['subAgent']);
     final spawn = _map(source['thread_spawn']);
     return (
@@ -344,10 +345,57 @@ final class CodexRemoteApi {
     );
   }
 
+  Future<bool> isThreadLoaded(String threadId) async {
+    final thread = await _readThreadData(threadId);
+    return switch (_map(thread['status'])['type']) {
+      'active' || 'idle' || 'systemError' => true,
+      _ => false,
+    };
+  }
+
+  Future<Map<String, dynamic>> _readThreadData(String threadId,
+      {bool includeTurns = false}) async {
+    final result = _map(await _rpc.request('thread/read', {
+      'threadId': threadId,
+      'includeTurns': includeTurns,
+    }));
+    return _map(result['thread']);
+  }
+
   Future<RemoteTurnPage> readThreadTurnsPage(
     String threadId, {
     String? cursor,
   }) async {
+    if (!_turnPagedThreads.contains(threadId)) {
+      try {
+        return await _readThreadItemPage(threadId, cursor);
+      } on RpcRemoteException catch (error) {
+        // Legacy history supports full items through turn pagination. A cursor
+        // issued by thread/items/list cannot be used with thread/turns/list.
+        if (error.code != -32601 || cursor != null) rethrow;
+        _turnPagedThreads.add(threadId);
+      }
+    }
+    final result = _map(await _rpc.requestWithTimeout(
+      'thread/turns/list',
+      {
+        'threadId': threadId,
+        'limit': 5,
+        'sortDirection': 'desc',
+        'itemsView': 'full',
+        if (cursor != null) 'cursor': cursor,
+      },
+      const Duration(minutes: 2),
+    ));
+    final turns = result['data'] as List<dynamic>? ?? const [];
+    return RemoteTurnPage(
+      items: List.unmodifiable(_parseTurnItems(turns.reversed)),
+      nextCursor: result['nextCursor'] as String?,
+    );
+  }
+
+  Future<RemoteTurnPage> _readThreadItemPage(
+      String threadId, String? cursor) async {
     final result = _map(await _rpc.requestWithTimeout(
       'thread/items/list',
       {
@@ -377,13 +425,19 @@ final class CodexRemoteApi {
     return _isActiveTurnStatus(turn['status']) ? turn['id'] as String? : null;
   }
 
-  Future<({String? completedTurnId, TaskTurnIssue? issue})>
-      readLatestTurnMetadata(String threadId) async {
+  Future<
+      ({
+        String? activeTurnId,
+        String? completedTurnId,
+        TaskTurnIssue? issue
+      })> readLatestTurnMetadata(String threadId) async {
     final turn = await _readLatestTurn(
       threadId,
       timeout: const Duration(seconds: 10),
     );
     return (
+      activeTurnId:
+          _isActiveTurnStatus(turn['status']) ? turn['id'] as String? : null,
       completedTurnId:
           turn['status'] == 'completed' ? turn['id'] as String? : null,
       issue: _parseFailedTurn(turn),
@@ -726,17 +780,8 @@ final class CodexRemoteApi {
 
   static TaskSnapshot parseThread(Map<String, dynamic> thread) {
     final id = thread['id'] as String? ?? 'unknown';
-    final items = <TaskItem>[];
-    final turns = thread['turns'] as List<dynamic>? ?? const [];
-    for (final rawTurn in turns) {
-      final turn = _map(rawTurn);
-      for (final rawItem in turn['items'] as List<dynamic>? ?? const []) {
-        final item = _parseItem(_map(rawItem));
-        if (item != null) {
-          items.add(item.copyWith(turnId: turn['id'] as String?));
-        }
-      }
-    }
+    final items =
+        _parseTurnItems(thread['turns'] as List<dynamic>? ?? const []).toList();
     final title = _firstText(
           thread['name'],
           thread['title'],
@@ -833,6 +878,17 @@ final class CodexRemoteApi {
       detail: detail,
       availableDecisions: decisions,
     );
+  }
+}
+
+Iterable<TaskItem> _parseTurnItems(Iterable<dynamic> turns) sync* {
+  for (final rawTurn in turns) {
+    final turn = _map(rawTurn);
+    final turnId = turn['id'] as String?;
+    for (final rawItem in turn['items'] as List<dynamic>? ?? const []) {
+      final item = _parseItem(_map(rawItem));
+      if (item != null) yield item.copyWith(turnId: turnId);
+    }
   }
 }
 

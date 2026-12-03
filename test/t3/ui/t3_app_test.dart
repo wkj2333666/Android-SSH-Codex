@@ -1198,6 +1198,82 @@ void main() {
     expect(commands.last, containsPair('threadId', 'thread-2'));
   });
 
+  _testApp(
+      'retries stale projects and threads without leaving the active thread',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(tester);
+    await tester.enterText(_hint('Message T3'), 'Unsent draft');
+    final socket = server.socket;
+    final originalThread = socket.requestId(_subscribeThread);
+    final stale = find.text('Project and thread lists are out of date');
+
+    socket.overflowShell();
+    await tester.pump();
+    expect(socket.payload(_subscribeShell)['afterSequence'], 8);
+    expect(stale, findsNothing);
+
+    socket.overflowShell();
+    await _finishAnimations(tester);
+    expect(stale, findsOneWidget);
+    expect(find.byType(T3ThreadView), findsOneWidget);
+    expect(tester.widget<IconButton>(_iconButton('Send message')).onPressed,
+        isNotNull);
+
+    await _tap(tester, 'Retry');
+    expect(stale, findsOneWidget);
+    expect(
+        tester.widget<TextButton>(_button<TextButton>('Retrying…')).onPressed,
+        isNull);
+    expect(socket.payload(_subscribeShell), isNot(contains('afterSequence')));
+    socket.chunk(_subscribeShell, [
+      {
+        'kind': 'snapshot',
+        'snapshot': {
+          'schemaVersion': 2,
+          'snapshotSequence': 10,
+          'projects': [_project('project-1', 'Fresh project', model: _codex)],
+          'threads': [_shellThread('new-thread', 'Fresh thread', _codex)],
+          'archivedThreads': [],
+        },
+      },
+      {'kind': 'synchronized'},
+    ]);
+    await _finishAnimations(tester);
+
+    expect(stale, findsNothing);
+    expect(server.controller.isConnected, isTrue);
+    expect(socket.requestId(_subscribeThread), originalThread);
+    expect(tester.widget<TextField>(_hint('Message T3')).controller!.text,
+        'Unsent draft');
+    await _tapTooltip(tester, 'Back to threads');
+    expect(find.widgetWithText(WorkspaceSectionHeader, 'Fresh project'),
+        findsOneWidget);
+    expect(find.text('Fresh thread'), findsOneWidget);
+    expect(find.text('Codex thread'), findsNothing);
+  });
+
+  _testApp('can retry loading the initial project and thread lists',
+      (tester, server) async {
+    await server.mount(tester);
+    await _tap(tester, 'Connect');
+    expect(find.text('Loading projects…'), findsOneWidget);
+    server.socket.overflowShell();
+    await _finishAnimations(tester);
+
+    expect(find.text('Could not load projects and threads'), findsOneWidget);
+    expect(find.text('Loading projects…'), findsNothing);
+    expect(server.controller.isConnected, isTrue);
+    await _tap(tester, 'Retry');
+    expect(server.socket.payload(_subscribeShell),
+        isNot(contains('afterSequence')));
+    server.socket.chunk(_subscribeShell, [_shellSnapshot]);
+    await _finishAnimations(tester);
+
+    expect(find.text('Could not load projects and threads'), findsNothing);
+    expect(find.text('Codex thread'), findsOneWidget);
+  });
+
   _testApp('keeps the active thread and composer available while reconnecting',
       (tester, server) async {
     await server.mountWorkspace(tester);
@@ -1621,6 +1697,8 @@ final class _Socket extends Fake implements WebSocketChannel {
   Map<String, Object?> _request(String tag) =>
       _sent.lastWhere((frame) => frame['tag'] == tag);
 
+  String requestId(String tag) => _request(tag)['id'] as String;
+
   Map<String, Object?> payload(String tag) =>
       _request(tag)['payload'] as Map<String, Object?>;
 
@@ -1642,6 +1720,24 @@ final class _Socket extends Fake implements WebSocketChannel {
         '_tag': 'Exit',
         'requestId': _request(_dispatchCommand)['id'],
         'exit': exit,
+      });
+
+  void overflowShell() => _receive({
+        '_tag': 'Exit',
+        'requestId': requestId(_subscribeShell),
+        'exit': {
+          '_tag': 'Failure',
+          'cause': [
+            {
+              '_tag': 'Fail',
+              'error': {
+                '_tag': 'OrchestrationV2GetShellSnapshotError',
+                'message': 'Failed while streaming the application shell',
+                'cause': {'name': 'LiveStreamBufferError'},
+              },
+            },
+          ],
+        },
       });
 
   Future<void> drop() => _incoming.close();

@@ -198,6 +198,7 @@ final class T3AppController extends ChangeNotifier {
 
   String? _resumeEnvironmentId;
   T3ShellState _shellState = T3ShellState();
+  bool _isShellStale = false;
   String? _activeThreadId;
   T3ThreadStreamState _activeThreadState = const T3ThreadStreamState();
   Object? _activeThreadError;
@@ -216,6 +217,8 @@ final class T3AppController extends ChangeNotifier {
   T3ServerConfig? get serverConfig => _session?.config;
   Uri? get webUiBaseUrl => isConnected ? _session?.tunnel?.httpBaseUrl : null;
   T3ShellState get shellState => _shellState;
+  bool get isShellStale => _isShellStale;
+  bool get isRefreshingShell => _isShellStale && _session?.shell != null;
   String? get activeThreadId => _activeThreadId;
   T3ThreadStreamState get activeThreadState => _activeThreadState;
   Object? get activeThreadError => _activeThreadError;
@@ -557,7 +560,9 @@ final class T3AppController extends ChangeNotifier {
         final client = session.client = T3EffectRpcClient(channel);
         session.closeRpc = client.close;
         session.rpc = T3RpcService(client);
-        unawaited(client.done.then((_) => _rpcEnded(session)));
+        unawaited(client.closed.then((error) {
+          if (isConnected) _streamFailed(session, error);
+        }));
         await channel.ready;
       });
       session.config = await step(
@@ -565,20 +570,13 @@ final class T3AppController extends ChangeNotifier {
           () async =>
               T3ServerConfig.fromJson(await session.rpc.serverGetConfig()));
       await step(T3ConnectionStage.shell, () async {
-        final sequence = shellState.snapshotSequence;
-        session.shell = _listen(
-            session,
-            session.rpc.subscribeShell(
-              afterSequence: sequence < 0 ? null : sequence,
-            ),
-            (item) => _shellState = T3ShellReducer.apply(_shellState, item));
+        _subscribeShell(session);
         _subscribeThread(session);
         await portForwards.attach(profile.id, forward);
-        if (session.client!.isClosed) {
-          throw StateError('T3 WebSocket closed during subscription setup.');
-        }
       });
       _checkSession(session);
+      final client = session.client!;
+      if (client.isClosed) throw await client.closed;
       session.setup.dispose();
       _phase = T3ConnectionPhase.connected;
       _lastError = null;
@@ -718,16 +716,6 @@ final class T3AppController extends ChangeNotifier {
     });
   }
 
-  void _rpcEnded(_T3Session session) {
-    if (_session != session || !isConnected) return;
-    _streamFailed(
-        session,
-        const T3RpcTransportException(
-          reason: T3RpcTransportFailureReason.closed,
-          message: 'WebSocket disconnected',
-        ));
-  }
-
   void _streamFailed(_T3Session session, Object error) {
     if (_session != session) return;
     final stage = !isConnected
@@ -738,20 +726,67 @@ final class T3AppController extends ChangeNotifier {
     unawaited(_fail(session, stage, error));
   }
 
+  void retryShell() {
+    final session = _session;
+    if (!isConnected ||
+        session == null ||
+        !_isShellStale ||
+        session.shell != null ||
+        session.client!.isClosed) {
+      return;
+    }
+    session.shellRetriedAfter = null;
+    _subscribeShell(session);
+    _changed();
+  }
+
+  void _subscribeShell(_T3Session session) {
+    final sequence = _isShellStale ? -1 : _shellState.snapshotSequence;
+    session.shell = _listen(
+      session,
+      session.rpc.subscribeShell(afterSequence: sequence < 0 ? null : sequence),
+      (item) {
+        _shellState = T3ShellReducer.apply(_shellState, item);
+        // Repository enrichment uses the snapshot envelope without replacing the lists.
+        if (item['kind'] == 'snapshot' &&
+            item['resolvedRepositoryIdentityRoots'] == null) {
+          _isShellStale = false;
+        }
+      },
+      onFailure: (error) {
+        if (!_isShellBufferOverflow(error)) {
+          _streamFailed(session, error);
+          return;
+        }
+        // The RPC lifecycle handles shutdown, including a close racing overflow.
+        if (session.client!.isClosed) return;
+
+        final subscription = session.shell!;
+        session.shell = null;
+        unawaited(boundedConnectionCleanup('t3.shell', subscription.cancel));
+        final cursor = _shellState.snapshotSequence;
+        if (!_isShellStale &&
+            cursor >= 0 &&
+            session.shellRetriedAfter != cursor) {
+          session.shellRetriedAfter = cursor;
+          _subscribeShell(session);
+          return;
+        }
+        _isShellStale = true;
+        _changed();
+      },
+    );
+  }
+
   StreamSubscription<Map<String, Object?>> _listen(
     _T3Session session,
     Stream<Map<String, Object?>> stream,
     void Function(Map<String, Object?>) apply, {
-    void Function(Object)? onFailure,
+    required void Function(Object) onFailure,
   }) {
     void fail(Object error) {
       if (_session != session) return;
-      if (onFailure == null) {
-        _streamFailed(session, error);
-      } else if (session.client?.isClosed == false) {
-        // The shell subscription and RPC lifecycle handle socket shutdown.
-        onFailure(error);
-      }
+      onFailure(error);
     }
 
     return stream.listen(
@@ -818,6 +853,8 @@ final class T3AppController extends ChangeNotifier {
         _activeThreadError = null;
       },
       onFailure: (error) {
+        // The shell subscription and RPC lifecycle handle socket shutdown.
+        if (session.client?.isClosed != false) return;
         final subscription = session.thread;
         if (subscription == null) return;
         session.thread = null;
@@ -1129,6 +1166,7 @@ final class T3AppController extends ChangeNotifier {
   void _resetProjections() {
     _resumeEnvironmentId = null;
     _shellState = T3ShellState();
+    _isShellStale = false;
     _activeThreadId = null;
     _activeThreadState = const T3ThreadStreamState();
     _activeThreadError = null;
@@ -1160,8 +1198,20 @@ final class _T3Session {
   late final T3RpcService rpc;
   T3ServerConfig? config;
   StreamSubscription<Map<String, Object?>>? shell;
+  int? shellRetriedAfter;
   StreamSubscription<Map<String, Object?>>? thread;
 }
+
+// The server wraps live shell buffer overflow in the shell RPC's failure type.
+// Effect's Defect codec serializes the nested error with its name.
+bool _isShellBufferOverflow(Object error) => switch (error) {
+      T3RpcException(
+        errorTag: 'OrchestrationV2GetShellSnapshotError',
+        rawError: {'cause': {'name': 'LiveStreamBufferError'}},
+      ) =>
+        true,
+      _ => false,
+    };
 
 bool _serverNotRunning(Object error) =>
     error is T3DiscoveryException &&

@@ -320,6 +320,12 @@ Every saved host has an explicit app-server mode:
 The selected mode is authoritative. A connection failure never silently falls
 back to another daemon or socket.
 
+If you see `already has an active writer`, another app-server owns the
+conversation. Two clients on the same app-server can follow the same turn;
+two separate app-servers using the same `CODEX_HOME` can read its saved
+history, but cannot both write to it. To interact from both devices, connect
+Android to the same running app-server as Desktop. Do not delete the lock.
+
 ## SSH configuration
 
 You can paste relevant `~/.ssh/config` contents into the host editor. The

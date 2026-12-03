@@ -392,7 +392,35 @@ void main() {
       transport.incoming.add(jsonEncode({
         'id': listRequest['id'],
         'result': {
-          'data': [],
+          'data': [
+            {'id': 'app-server', 'source': 'appServer'},
+            {
+              'id': 'import',
+              'source': {'custom': 'desktop-import'},
+            },
+            {'id': 'old'},
+            {'id': 'fork', 'forkedFromId': 'app-server'},
+            {
+              'id': 'spawned',
+              'parentThreadId': 'app-server',
+              'source': 'vscode'
+            },
+            {
+              'id': 'review',
+              'source': {'subAgent': 'review'},
+            },
+            {
+              'id': 'legacy-spawn',
+              'source': {
+                'subAgent': {
+                  'thread_spawn': {
+                    'parent_thread_id': 'app-server',
+                    'depth': 1
+                  },
+                },
+              },
+            },
+          ],
           'nextCursor': 'next-page',
         },
       }));
@@ -400,7 +428,8 @@ void main() {
       final result = await page;
       await pumpEventQueue();
 
-      expect(result.tasks, isEmpty);
+      expect(result.tasks.map((task) => task.id),
+          ['app-server', 'import', 'old', 'fork']);
       expect(result.nextCursor, 'next-page');
       expect(transport.sent, hasLength(1));
     } finally {
@@ -420,6 +449,11 @@ void main() {
         'result': {
           'data': [
             {'id': 'one', 'cwd': '/srv/one'},
+            {
+              'id': 'child',
+              'cwd': '/srv/child-only',
+              'source': {'subAgent': 'compact'},
+            },
           ],
           'nextCursor': 'page-2',
         },
@@ -601,6 +635,69 @@ void main() {
     } finally {
       await rpc.close();
     }
+  });
+
+  test('reads legacy history through full turn pages after method unavailable',
+      () async {
+    final transport = _RecordingTransport();
+    final rpc = JsonRpcClient(transport)..start();
+    addTearDown(rpc.close);
+    final api = CodexRemoteApi(rpc);
+    final reading = api.readThreadTurnsPage('legacy');
+    final request = jsonDecode(transport.sent.single) as Map<String, dynamic>;
+    expect(request['method'], 'thread/items/list');
+    transport.incoming.add(jsonEncode({
+      'id': request['id'],
+      'error': {
+        'code': -32601,
+        'message': 'thread/items/list is not supported yet'
+      },
+    }));
+    await pumpEventQueue();
+    final fallback = jsonDecode(transport.sent.last) as Map<String, dynamic>;
+    expect(fallback['method'], 'thread/turns/list');
+    final params = {
+      'threadId': 'legacy',
+      'limit': 5,
+      'sortDirection': 'desc',
+      'itemsView': 'full',
+    };
+    expect(fallback['params'], params);
+    transport.incoming.add(jsonEncode({
+      'id': fallback['id'],
+      'result': {
+        'data': [
+          {
+            'id': 'recent',
+            'items': [
+              {'id': 'u', 'type': 'userMessage', 'text': 'Question'},
+              {'id': 'a', 'type': 'agentMessage', 'text': 'Answer'},
+            ],
+          },
+          {
+            'id': 'older',
+            'items': [
+              {'id': 'before', 'type': 'agentMessage', 'text': 'Earlier'},
+            ],
+          },
+        ],
+        'nextCursor': 'turn-cursor',
+      },
+    }));
+    final page = await reading;
+    expect(page.items.map((item) => item.id), ['before', 'u', 'a']);
+    expect(
+        page.items.map((item) => item.turnId), ['older', 'recent', 'recent']);
+    final more = api.readThreadTurnsPage('legacy', cursor: page.nextCursor);
+    final next = jsonDecode(transport.sent.last) as Map<String, dynamic>;
+    expect(next['method'], 'thread/turns/list');
+    expect(next['params'], {...params, 'cursor': 'turn-cursor'});
+    transport.incoming.add(jsonEncode({
+      'id': next['id'],
+      'result': {'data': []},
+    }));
+    expect((await more).items, isEmpty);
+    expect(transport.sent, hasLength(3));
   });
 
   test('loaded thread list sends an explicit empty params object', () async {

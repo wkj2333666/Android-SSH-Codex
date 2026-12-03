@@ -943,12 +943,7 @@ final class AppController extends ChangeNotifier {
       _reconnectAttempt = 0;
       _expediteReconnect = false;
       if (reconnecting || preserveWorkspace) {
-        await _recoverSelectedTaskAfterReconnect(
-          api,
-          attempt: attempt,
-          epoch: _epoch,
-          profileId: profile.id,
-        );
+        unawaited(_reloadSelectedTask());
       }
       if (attempt != _connectionAttempt) return;
       notifyListeners();
@@ -1119,8 +1114,7 @@ final class AppController extends ChangeNotifier {
         _expediteReconnect = true;
         await _handleTransportLoss(attempt, profile);
       } else if (available) {
-        await _recoverSelectedTaskAfterReconnect(api,
-            attempt: attempt, epoch: epoch, profileId: profile.id);
+        unawaited(_reloadSelectedTask());
       }
     } catch (error) {
       Diagnostics.record(
@@ -1230,12 +1224,7 @@ final class AppController extends ChangeNotifier {
       }
       _expediteReconnect = false;
       _startRefreshTimer();
-      unawaited(_recoverSelectedTaskAfterReconnect(
-        api,
-        attempt: attempt,
-        epoch: epoch,
-        profileId: profile.id,
-      ));
+      unawaited(_reloadSelectedTask());
       if (_isCurrentSession(api, attempt, epoch, profile.id) &&
           !_inBackground) {
         unawaited(refreshTasks());
@@ -1441,7 +1430,9 @@ final class AppController extends ChangeNotifier {
     return (page: page, details: details);
   }
 
-  Future<void> retrySelectedTaskDetails() async {
+  Future<void> retrySelectedTaskDetails() => _reloadSelectedTask();
+
+  Future<void> _reloadSelectedTask() async {
     final taskId = _selectedTaskId;
     if (taskId != null) await _loadInitialTaskContext(taskId);
   }
@@ -1457,18 +1448,6 @@ final class AppController extends ChangeNotifier {
     final token = _historyLoadState.beginInitial(taskId);
     notifyListeners();
     try {
-      String? subscriptionError;
-      try {
-        await _ensureThreadSubscribed(taskId,
-            api: api, attempt: attempt, epoch: epoch, profileId: profileId);
-      } catch (exception) {
-        subscriptionError =
-            'Live updates unavailable: ${_friendlyError(exception)}';
-      }
-      if (!_isCurrentSession(api, attempt, epoch, profileId) ||
-          _selectedTaskId != taskId) {
-        return;
-      }
       _agentDeltaBatcher.flush();
       final readToken = _taskReducer.captureItemsRead(epoch, taskId);
       final page = await api.readThreadTurnsPage(taskId);
@@ -1479,15 +1458,23 @@ final class AppController extends ChangeNotifier {
       _agentDeltaBatcher.flush();
       _taskReducer.mergeLatestItems(epoch, taskId, page.items,
           readToken: readToken);
+      final subscribed = _subscribedThreadIds.contains(taskId);
       unawaited(_restoreLatestTurnMetadata(
         api,
         epoch,
-        taskId,
+        token,
         predictionRevision: predictionRevision,
-        subscribed: subscriptionError == null,
+        subscribed: subscribed,
       ));
-      if (subscriptionError != null) {
-        _historyLoadState.fail(token, subscriptionError);
+      if (!subscribed) {
+        unawaited(_rejoinLoadedTask(
+          token,
+          api: api,
+          attempt: attempt,
+          epoch: epoch,
+          profileId: profileId,
+          predictionRevision: predictionRevision,
+        ));
       }
     } catch (exception) {
       if (api != _api || epoch != _epoch) return;
@@ -1496,17 +1483,58 @@ final class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> _rejoinLoadedTask(
+    TaskHistoryPageToken token, {
+    required CodexRemoteApi api,
+    required int attempt,
+    required int epoch,
+    required String profileId,
+    required int predictionRevision,
+  }) async {
+    final taskId = token.taskId;
+    bool isCurrent() =>
+        _isCurrentSession(api, attempt, epoch, profileId) &&
+        _historyLoadState.isCurrentInitial(token);
+    try {
+      // Resume is the subscription RPC. Only rejoin a thread this server
+      // already has in memory so opening history doesn't acquire a writer.
+      if (!await api.isThreadLoaded(taskId) || !isCurrent()) return;
+      await _ensureThreadSubscribed(taskId,
+          api: api, attempt: attempt, epoch: epoch, profileId: profileId);
+      if (!isCurrent()) return;
+      // Catch up on items written between the history read and live join.
+      await _catchUpTaskItems(taskId,
+          api: api, epoch: epoch, isCurrent: isCurrent);
+      if (!isCurrent()) return;
+      await _restoreLatestTurnMetadata(
+        api,
+        epoch,
+        token,
+        predictionRevision: predictionRevision,
+        subscribed: true,
+      );
+    } catch (exception) {
+      if (!isCurrent()) return;
+      _historyLoadState.reportLiveError(
+          token, 'Live updates unavailable: ${_friendlyError(exception)}');
+      notifyListeners();
+    }
+  }
+
   Future<void> _restoreLatestTurnMetadata(
     CodexRemoteApi api,
     int epoch,
-    String taskId, {
+    TaskHistoryPageToken token, {
     required int predictionRevision,
     required bool subscribed,
   }) async {
+    final taskId = token.taskId;
     final revision = _turnIssues.revision;
     try {
       final latest = await api.readLatestTurnMetadata(taskId);
-      if (api != _api || epoch != _epoch || taskId != _selectedTaskId) {
+      if (api != _api ||
+          epoch != _epoch ||
+          !_historyLoadState.isCurrentInitial(token)) {
         return;
       }
       final issue = latest.issue;
@@ -1515,13 +1543,18 @@ final class AppController extends ChangeNotifier {
         notifyListeners();
       }
       final turnId = latest.completedTurnId;
-      if (turnId != null &&
-          subscribed &&
-          predictionRevision == _predictionRevision) {
-        // A completion missed while away can leave a cached active turn.
-        // The revision prevents this snapshot from replacing a live update.
-        if (_activeTurnIds.remove(taskId) != null) notifyListeners();
-        unawaited(_requestPrediction(taskId, turnId, fromHistory: true));
+      if (predictionRevision == _predictionRevision) {
+        // A snapshot must not overwrite turn events received while reading.
+        final previous = _activeTurnIds[taskId];
+        if (latest.activeTurnId case final activeTurnId?) {
+          _activeTurnIds[taskId] = activeTurnId;
+        } else {
+          _activeTurnIds.remove(taskId);
+        }
+        if (previous != latest.activeTurnId) notifyListeners();
+        if (turnId != null && subscribed) {
+          unawaited(_requestPrediction(taskId, turnId, fromHistory: true));
+        }
       }
     } catch (_) {
       // Turn metadata is optional; loading the timeline must remain separate.
@@ -2758,24 +2791,30 @@ final class AppController extends ChangeNotifier {
     ));
   }
 
-  Future<void> _recoverSelectedTaskAfterReconnect(
-    CodexRemoteApi api, {
-    required int attempt,
+  Future<void> _catchUpTaskItems(
+    String threadId, {
+    required CodexRemoteApi api,
     required int epoch,
-    required String profileId,
+    required bool Function() isCurrent,
   }) async {
-    final threadId = _selectedTaskId;
-    if (threadId == null) return;
-    await _loadInitialTaskContext(threadId);
-    if (!_isCurrentSession(api, attempt, epoch, profileId)) return;
-    await _catchUpTaskContext(
-      threadId,
-      api: api,
-      attempt: attempt,
-      epoch: epoch,
-      profileId: profileId,
-      readItems: false,
-    );
+    try {
+      _agentDeltaBatcher.flush();
+      final readToken = _taskReducer.captureItemsRead(epoch, threadId);
+      final page = await api.readThreadTurnsPage(threadId);
+      if (!isCurrent()) return;
+      _agentDeltaBatcher.flush();
+      _taskReducer.mergeLatestItems(epoch, threadId, page.items,
+          readToken: readToken);
+      if (_selectedTaskId == threadId && _historyLoadState.taskId != threadId) {
+        final token = _historyLoadState.beginInitial(threadId);
+        _historyLoadState.complete(token, nextCursor: page.nextCursor);
+      }
+      notifyListeners();
+    } catch (exception) {
+      if (isCurrent()) {
+        debugPrint('Could not catch up selected task context: $exception');
+      }
+    }
   }
 
   Future<void> _catchUpTaskContext(
@@ -2784,30 +2823,14 @@ final class AppController extends ChangeNotifier {
     required int attempt,
     required int epoch,
     required String profileId,
-    bool readItems = true,
   }) async {
-    if (readItems) {
-      try {
-        _agentDeltaBatcher.flush();
-        final readToken = _taskReducer.captureItemsRead(epoch, threadId);
-        final page = await api.readThreadTurnsPage(threadId);
-        if (!_isCurrentSession(api, attempt, epoch, profileId)) return;
-        _agentDeltaBatcher.flush();
-        _taskReducer.mergeLatestItems(epoch, threadId, page.items,
-            readToken: readToken);
-        if (_selectedTaskId == threadId &&
-            _historyLoadState.taskId != threadId) {
-          final token = _historyLoadState.beginInitial(threadId);
-          _historyLoadState.complete(token, nextCursor: page.nextCursor);
-        }
-        notifyListeners();
-      } catch (exception) {
-        debugPrint('Could not catch up selected task context: $exception');
-      }
-    }
+    bool isCurrent() => _isCurrentSession(api, attempt, epoch, profileId);
+    await _catchUpTaskItems(threadId,
+        api: api, epoch: epoch, isCurrent: isCurrent);
+    if (!isCurrent()) return;
     try {
       final activeTurnId = await api.readActiveTurnId(threadId);
-      if (!_isCurrentSession(api, attempt, epoch, profileId)) return;
+      if (!isCurrent()) return;
       if (activeTurnId == null) {
         _activeTurnIds.remove(threadId);
       } else {
@@ -3268,6 +3291,7 @@ final class AppController extends ChangeNotifier {
         _taskReducer.setServiceTier(epoch, threadId, settings.serviceTier);
       }
       _subscribedThreadIds = {..._subscribedThreadIds, threadId};
+      if (_selectedTaskId == threadId) notifyListeners();
     }();
     _pendingThreadSubscriptions[threadId] = operation;
     try {

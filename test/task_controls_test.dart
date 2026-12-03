@@ -20,6 +20,7 @@ class Transport implements RpcTransport {
   final input = StreamController<String>();
   final calls = <Map<String, dynamic>>[];
   final Set<String> withheldMethods = {};
+  bool threadLoaded = false;
   Map<String, dynamic> Function(Map<String, dynamic>)? handle;
   @override
   Stream<String> get messages => input.stream;
@@ -28,7 +29,13 @@ class Transport implements RpcTransport {
     final request = (jsonDecode(value) as Map).cast<String, dynamic>();
     calls.add(request);
     if (withheldMethods.contains(request['method'])) return;
-    final result = handle?.call(request) ?? <String, dynamic>{};
+    final result = request['method'] == 'thread/read' && threadLoaded
+        ? {
+            'thread': {
+              'status': {'type': 'idle'},
+            },
+          }
+        : handle?.call(request) ?? <String, dynamic>{};
     if (request.containsKey('id')) {
       input.add(jsonEncode({'id': request['id'], 'result': result}));
     }
@@ -58,6 +65,7 @@ void main() {
         'composer prediction fills an editable draft via ${keyboard ? 'Tab' : 'tap'} without sending',
         (tester) async {
       final transport = Transport()
+        ..threadLoaded = true
         ..handle = (call) => switch (call['method']) {
               'thread/sample' => {
                   'sourceTurnId': 'finished',
@@ -142,6 +150,7 @@ void main() {
   test('reopening a completed task reuses the suggestion without resampling',
       () async {
     final transport = Transport()
+      ..threadLoaded = true
       ..handle = (call) => switch (call['method']) {
             'thread/turns/list' => {
                 'data': [
@@ -173,7 +182,7 @@ void main() {
 
   test('history cannot sample an older turn after a newer live turn starts',
       () async {
-    final transport = Transport()..withheldMethods.add('thread/turns/list');
+    final transport = Transport()..threadLoaded = true;
     final rpc = JsonRpcClient(transport)..start();
     final controller =
         AppController.connectedForTesting(rpc: rpc, cachedTasks: [task()]);
@@ -182,8 +191,11 @@ void main() {
       await rpc.close();
     });
     await controller.selectTask('task');
+    await pumpEventQueue();
+    transport.withheldMethods.add('thread/turns/list');
+    await controller.retrySelectedTaskDetails();
     final read = transport.calls
-        .singleWhere((call) => call['method'] == 'thread/turns/list');
+        .lastWhere((call) => call['method'] == 'thread/turns/list');
     transport.notify('turn/started', {
       'threadId': 'task',
       'turn': {'id': 'new', 'status': 'inProgress'},
@@ -206,6 +218,7 @@ void main() {
       () async {
     var finished = false;
     final transport = Transport()
+      ..threadLoaded = true
       ..handle = (call) => switch (call['method']) {
             'thread/turns/list' => {
                 'data': [
@@ -247,6 +260,7 @@ void main() {
 
   test('opening a completed task with a draft does not sample', () async {
     final transport = Transport()
+      ..threadLoaded = true
       ..handle = (call) => call['method'] == 'thread/turns/list'
           ? {
               'data': [
@@ -449,6 +463,7 @@ void main() {
 
   test('inherits remote Fast without overriding it on new turns', () async {
     final transport = Transport()
+      ..threadLoaded = true
       ..handle = (call) => switch (call['method']) {
             'thread/resume' => {
                 'model': 'model',
@@ -461,6 +476,7 @@ void main() {
     final controller =
         AppController.connectedForTesting(rpc: rpc, cachedTasks: [task()]);
     await controller.selectTask('task');
+    await pumpEventQueue();
     expect(controller.selectedTask!.serviceTier, 'fast');
     expect(controller.draftForTask('task').settings.serviceTier, isNull);
     await controller.sendPrompt('Use remote settings');
@@ -511,7 +527,9 @@ void main() {
   });
 
   test('Desktop Fast update wins over an older resume response', () async {
-    final transport = Transport()..withheldMethods.add('thread/resume');
+    final transport = Transport()
+      ..threadLoaded = true
+      ..withheldMethods.add('thread/resume');
     final rpc = JsonRpcClient(transport)..start();
     final controller =
         AppController.connectedForTesting(rpc: rpc, cachedTasks: [task()]);
@@ -532,6 +550,7 @@ void main() {
       },
     }));
     await selecting;
+    await pumpEventQueue();
     expect(controller.selectedTask!.serviceTier, 'fast');
     controller.dispose();
     await rpc.close();

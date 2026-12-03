@@ -243,6 +243,20 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
             overflow: TextOverflow.ellipsis,
           ),
         ),
+      if (_controller.isConnected && _controller.isShellStale)
+        ListTile(
+          tileColor: theme.colorScheme.secondaryContainer,
+          title: Text(
+            _controller.shellState.snapshotSequence < 0
+                ? 'Could not load projects and threads'
+                : 'Project and thread lists are out of date',
+          ),
+          trailing: TextButton(
+            onPressed:
+                _controller.isRefreshingShell ? null : _controller.retryShell,
+            child: Text(_controller.isRefreshingShell ? 'Retrying…' : 'Retry'),
+          ),
+        ),
     ];
   }
 
@@ -370,6 +384,10 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
     bool searching,
     Map<String, T3Provider> providers,
   ) {
+    if (_controller.isShellStale &&
+        _controller.shellState.snapshotSequence < 0) {
+      return const SizedBox.shrink();
+    }
     if (!showRecent && project == null) {
       return ListView(
         children: [

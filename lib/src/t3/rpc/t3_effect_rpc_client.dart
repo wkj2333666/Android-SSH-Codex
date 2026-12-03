@@ -42,6 +42,7 @@ final class T3EffectRpcClient {
   final _joiner = T3SocketFrameJoiner();
   final _pending = <String, _PendingCall>{};
   final _done = Completer<void>();
+  final _closed = Completer<T3RpcTransportException>();
   late final StreamSubscription<Object?> _incoming;
   Timer? _pingTimer;
   Timer? _livenessTimer;
@@ -50,6 +51,9 @@ final class T3EffectRpcClient {
   int _lastId = 0;
 
   bool get isClosed => _closeReason != null;
+
+  /// Reports shutdown before the channel finishes closing.
+  Future<T3RpcTransportException> get closed => _closed.future;
   Future<void> get done => _done.future;
 
   Future<Object?> request(String tag, Map<String, Object?> payload) {
@@ -327,6 +331,7 @@ final class T3EffectRpcClient {
   void _shutdown(T3RpcTransportException reason) {
     if (isClosed) return;
     _closeReason = reason;
+    _closed.complete(reason);
     _pingTimer?.cancel();
     _livenessTimer?.cancel();
     _joiner.reset();

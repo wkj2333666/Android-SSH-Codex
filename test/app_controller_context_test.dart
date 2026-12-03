@@ -11,17 +11,26 @@ final class _Transport implements RpcTransport {
   final incoming = StreamController<String>();
   final outgoing = StreamController<Map<String, dynamic>>();
   late final requests = StreamIterator(outgoing.stream);
+  final calls = <String>[];
+  bool loaded = false;
 
   @override
   Stream<String> get messages => incoming.stream;
   @override
   void send(String message) {
     final request = jsonDecode(message) as Map<String, dynamic>;
+    calls.add(request['method'] as String);
     switch (request['method']) {
       case 'thread/goal/get':
         reply(request, {'goal': null});
       case 'thread/turns/list':
         reply(request, {'data': []});
+      case 'thread/read':
+        reply(request, {
+          'thread': {
+            'status': {'type': loaded ? 'active' : 'notLoaded'},
+          },
+        });
       default:
         outgoing.add(request);
     }
@@ -41,9 +50,11 @@ final class _Transport implements RpcTransport {
 
   void reply(Map<String, dynamic> request, Map<String, dynamic> result) =>
       incoming.add(jsonEncode({'id': request['id'], 'result': result}));
-  void fail(Map<String, dynamic> request) => incoming.add(jsonEncode({
+  void fail(Map<String, dynamic> request,
+          {int code = -32000, String message = 'read unavailable'}) =>
+      incoming.add(jsonEncode({
         'id': request['id'],
-        'error': {'code': -32000, 'message': 'read unavailable'}
+        'error': {'code': code, 'message': message}
       }));
   void notify(String method, Map<String, dynamic> params) =>
       incoming.add(jsonEncode({'method': method, 'params': params}));
@@ -87,13 +98,10 @@ void main() {
     await transport.outgoing.close();
   });
 
-  test('cached task resumes before latest read and keeps chronological order',
+  test('opening an unloaded cached task reads history without a resume',
       () async {
     final selecting = controller.selectTask('one');
     expect(controller.selectedTask!.items.last.text, 'Cached partial');
-    final resume = await transport.next('thread/resume');
-    expect(resume['params']['excludeTurns'], isTrue);
-    transport.reply(resume, {});
     final read = await transport.next('thread/items/list');
     transport.reply(read,
         page([('b', 'Complete answer'), ('c', 'New reply')], cursor: 'older'));
@@ -114,7 +122,6 @@ void main() {
     expect(controller.selectedTask!.items[1].text, 'Complete answer');
 
     final reopening = controller.selectTask('one');
-    // No redundant resume on the same RPC session.
     transport.reply(await transport.next('thread/items/list'),
         page([('b', 'Revised'), ('c', 'New reply')]));
     await reopening;
@@ -123,11 +130,11 @@ void main() {
         {'threadId': 'one', 'itemId': 'c', 'delta': ' streamed'});
     await Future<void>.delayed(const Duration(milliseconds: 60));
     expect(controller.selectedTask!.items.last.text, 'New reply streamed');
+    expect(transport.calls, isNot(contains('thread/resume')));
   });
 
   test('in-flight snapshot cannot replace a newer completed item', () async {
     final selecting = controller.selectTask('one');
-    transport.reply(await transport.next('thread/resume'), {});
     final read = await transport.next('thread/items/list');
     transport.notify('item/completed', {
       'threadId': 'one',
@@ -145,7 +152,6 @@ void main() {
 
   test('refresh failure retains cache and exposes a retryable error', () async {
     final selecting = controller.selectTask('one');
-    transport.reply(await transport.next('thread/resume'), {});
     transport.fail(await transport.next('thread/items/list'));
     await selecting;
     expect(controller.selectedTask!.items.last.text, 'Cached partial');
@@ -158,31 +164,61 @@ void main() {
     expect(controller.selectedTask!.items.last.text, 'Recovered');
   });
 
-  test('failed subscription still reads history and retries subscription',
+  test('writer conflict leaves history, pagination, and other RPCs usable',
       () async {
+    transport.loaded = true;
     final selecting = controller.selectTask('one');
-    transport.fail(await transport.next('thread/resume'));
     transport.reply(await transport.next('thread/items/list'),
-        page([('b', 'Read-only latest')]));
+        page([('b', 'Read-only latest')], cursor: 'older'));
+    final resume = await transport.next('thread/resume');
     await selecting;
     expect(controller.selectedTask!.items.last.text, 'Read-only latest');
+    expect(controller.isTaskDetailLoading('one'), isFalse);
+    final older = controller.loadOlderSelectedTaskContext();
+    final olderRead = await transport.next('thread/items/list');
+    expect(olderRead['params']['cursor'], 'older');
+    transport.fail(resume,
+        code: -32600, message: 'thread one already has an active writer');
+    await pumpEventQueue();
     expect(controller.taskDetailError('one'),
-        contains('Live updates unavailable'));
-    final retry = controller.retrySelectedTaskDetails();
-    transport.reply(await transport.next('thread/resume'), {});
-    transport.reply(
-        await transport.next('thread/items/list'), page([('b', 'Subscribed')]));
-    await retry;
-    expect(controller.taskDetailError('one'), isNull);
+        'Live updates unavailable: thread one already has an active writer');
+    transport.reply(olderRead, page([('before', 'Even older')]));
+    await older;
+    expect(controller.selectedTask!.items.first.text, 'Even older');
+    final unrelated = rpc.request('model/list');
+    transport.reply(await transport.next('model/list'), {'data': []});
+    expect(await unrelated, {'data': []});
+    expect(controller.isConnected, isTrue);
+    expect(transport.calls.where((method) => method == 'thread/resume'),
+        hasLength(1));
   });
 
-  test('overlapping opens share resume and reject an older history response',
+  test('joins an already loaded thread and catches up after history is visible',
       () async {
-    final first = controller.selectTask('one');
+    transport.loaded = true;
+    final opening = controller.selectTask('one');
+    transport.reply(
+        await transport.next('thread/items/list'), page([('b', 'History')]));
     final resume = await transport.next('thread/resume');
-    final second = controller.selectTask('one');
+    await opening;
+    expect(controller.selectedTask!.items.last.text, 'History');
+    expect(resume['params']['excludeTurns'], isTrue);
     transport.reply(resume, {});
+    transport.reply(await transport.next('thread/items/list'),
+        page([('b', 'History'), ('c', 'Arrived during join')]));
+    await pumpEventQueue();
+    expect(controller.selectedTask!.items.last.text, 'Arrived during join');
+    transport.notify('item/agentMessage/delta',
+        {'threadId': 'one', 'itemId': 'c', 'delta': ' and streamed'});
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(controller.selectedTask!.items.last.text,
+        'Arrived during join and streamed');
+  });
+
+  test('overlapping opens reject an older history response', () async {
+    final first = controller.selectTask('one');
     final oldRead = await transport.next('thread/items/list');
+    final second = controller.selectTask('one');
     final newRead = await transport.next('thread/items/list');
     transport.reply(newRead, page([('b', 'Newest')], cursor: 'new-cursor'));
     await second;
