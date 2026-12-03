@@ -280,6 +280,11 @@ HarmonyOS devices with Android compatibility can use the Android APK instead.
 The app remembers an intentional connection and reconnects after restart or a
 temporary network failure. Using **Disconnect** clears that intent.
 
+In Android SSH Codex, **Connected** means the Codex server has accepted the
+connection. You can open a cached conversation while the project and task
+lists refresh. If the list refresh fails, retry it from **Tasks** without
+reconnecting to the host.
+
 ### Shared projects
 
 Projects are stored on the connected Codex server using its project APIs.
