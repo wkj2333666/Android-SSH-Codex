@@ -259,6 +259,43 @@ void main() {
     expect(unknown.title, 'A future item');
   });
 
+  test('decodes tool calls and work notes shown in the work log', () {
+    final tool = T3TurnItem.fromJson({
+      ...turnItem('dynamic_tool'),
+      'toolName': 'ssh-bridge.remote_run',
+      'input': {'host': 'dev', 'command': 'ls'},
+      'output': {'content': 'ok'},
+    }) as T3DynamicToolItem;
+    expect(tool.toolName, 'ssh-bridge.remote_run');
+    expect((tool.input as Map)['host'], 'dev');
+    expect(tool.outputOmitted, isFalse);
+    expect(() => (tool.input as Map).clear(), throwsUnsupportedError);
+
+    final bare =
+        T3TurnItem.fromJson(turnItem('dynamic_tool')) as T3DynamicToolItem;
+    expect(bare.toolName, isNull);
+    expect(bare.input, isNull);
+    expect(bare.output, isNull);
+
+    final notes = {
+      'checkpoint': {'files': []},
+      'notification': {'summary': 'Command finished'},
+      'compaction': {'summary': 'Compacted'},
+      'handoff': {'summary': 'Handed off'},
+    };
+    for (final MapEntry(:key, :value) in notes.entries) {
+      final note = T3TurnItem.fromJson({...turnItem(key), ...value});
+      expect(note, isA<T3WorkNoteItem>(), reason: key);
+      expect(note.type, key);
+    }
+    expect(
+      (T3TurnItem.fromJson({...turnItem('notification'), 'summary': 'Done'})
+              as T3WorkNoteItem)
+          .summary,
+      'Done',
+    );
+  });
+
   test('unsupported turn items use the public fallback subtype', () {
     String? fallbackType(T3TurnItem item) => switch (item) {
           T3UnknownTurnItem(:final rawType) => rawType,
@@ -274,6 +311,8 @@ void main() {
           T3ApprovalRequestItem() ||
           T3UserInputRequestItem() ||
           T3SubagentItem() ||
+          T3DynamicToolItem() ||
+          T3WorkNoteItem() ||
           T3ErrorItem() ||
           T3SystemNoticeItem() ||
           T3RunInterruptItem() =>
@@ -281,16 +320,11 @@ void main() {
         };
 
     for (final type in [
-      'notification',
-      'checkpoint',
-      'compaction',
-      'handoff',
       'fork',
       'thread_created',
       'secret_request',
       'link_request',
       'feedback_request',
-      'dynamic_tool',
     ]) {
       final item = T3TurnItem.fromJson({...turnItem(type), 'title': type});
       expect(fallbackType(item), type);

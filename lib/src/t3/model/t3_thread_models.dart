@@ -23,6 +23,7 @@ final class T3RuntimeRequest {
     required this.answers,
     required this.createdAt,
     required this.resolvedAt,
+    this.responseCapability,
   });
 
   factory T3RuntimeRequest.fromJson(Map<String, Object?> json) {
@@ -32,6 +33,8 @@ final class T3RuntimeRequest {
     final decision = wire.nullable<String>('decision', optional: true);
     final answers =
         wire.nullable<Map<String, Object?>>('answers', optional: true);
+    final capability = wire.nullable<Map<String, Object?>>('responseCapability',
+        optional: true);
     return T3RuntimeRequest._(
       id: wire.id('id'),
       nodeId: wire.id('nodeId'),
@@ -56,6 +59,9 @@ final class T3RuntimeRequest {
       answers: answers == null ? null : T3Wire.freezeObject(answers),
       createdAt: wire.date('createdAt'),
       resolvedAt: wire.nullableDate('resolvedAt'),
+      responseCapability: capability == null
+          ? null
+          : T3Wire(capability, '${wire.path}.responseCapability').id('type'),
     );
   }
 
@@ -68,6 +74,9 @@ final class T3RuntimeRequest {
   final Map<String, Object?>? answers;
   final DateTime createdAt;
   final DateTime? resolvedAt;
+
+  /// `live`, `message` or `not_resumable`; null on servers that omit it.
+  final String? responseCapability;
 }
 
 final class T3Run {

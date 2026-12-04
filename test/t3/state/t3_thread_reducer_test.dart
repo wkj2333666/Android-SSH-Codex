@@ -199,8 +199,9 @@ void main() {
     expect(projection.visibleTurnItems.map((item) => item.id),
         ['delegated', 'tool', 'command', 'answer']);
     expect((projection.visibleTurnItems[0] as T3SubagentItem).progress, isNull);
-    expect((projection.visibleTurnItems[1] as T3UnknownTurnItem).rawType,
-        'dynamic_tool');
+    final toolItem = projection.visibleTurnItems[1] as T3DynamicToolItem;
+    expect(toolItem.toolName, 'inspect');
+    expect((toolItem.input as Map)['target'], 'fixture');
     expect((projection.visibleTurnItems[2] as T3CommandExecutionItem).exitCode,
         isNull);
 
