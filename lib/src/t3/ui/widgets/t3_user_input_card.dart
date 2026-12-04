@@ -200,6 +200,8 @@ class _T3UserInputCardState extends State<T3UserInputCard> {
     final onRespond = widget.onRespond;
     final onDismiss = widget.onDismiss;
     final enabled = _submission == null;
+    final dismissible = request?.responseCapability == 'message' ||
+        item.responseMode == 'message';
     final canSubmit =
         pending && enabled && onRespond != null && _answers(questions) != null;
     final theme = Theme.of(context);
@@ -233,17 +235,26 @@ class _T3UserInputCardState extends State<T3UserInputCard> {
                         : null,
                     child: const Text('Submit'),
                   ),
-                  TextButton(
-                    onPressed: enabled && onDismiss != null
-                        ? () => _submit(
-                              'dismiss',
-                              () => onDismiss(item.requestId),
-                            )
-                        : null,
-                    child: const Text('Dismiss'),
-                  ),
+                  if (dismissible)
+                    TextButton(
+                      onPressed: enabled && onDismiss != null
+                          ? () => _submit(
+                                'dismiss',
+                                () => onDismiss(item.requestId),
+                              )
+                          : null,
+                      child: const Text('Dismiss'),
+                    ),
                 ],
               ),
+              // T3 only accepts a dismissal for questions the agent can
+              // continue without; the rest need an answer or a stopped turn.
+              if (!dismissible)
+                Text(
+                  'The agent is waiting for this answer. '
+                  'Answer it, or stop the turn.',
+                  style: theme.textTheme.bodySmall,
+                ),
             ] else ...[
               Chip(
                 label: Text(switch (request?.status) {

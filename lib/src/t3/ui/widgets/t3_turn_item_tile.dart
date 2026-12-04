@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 
 import '../../../ui/widgets/markdown_content.dart';
@@ -34,7 +36,11 @@ class T3TurnItemTile extends StatelessWidget {
   final Future<void> Function(String requestId)? onDismissUserInput;
 
   static String? groupedActivityLabel(T3TurnItem item) {
-    if (const {'failed', 'cancelled', 'interrupted'}.contains(item.status)) {
+    // Tool calls and bookkeeping fail routinely (a missing file, a retried
+    // MCP call). Keep them collapsed; their status shows in the details.
+    final routine = item is T3DynamicToolItem || item is T3WorkNoteItem;
+    if (!routine &&
+        const {'failed', 'cancelled', 'interrupted'}.contains(item.status)) {
       return null;
     }
     final presentation = _activityPresentation(item);
@@ -43,6 +49,16 @@ class T3TurnItemTile extends StatelessWidget {
 
   static (String, IconData)? _activityPresentation(T3TurnItem item) =>
       switch (item) {
+        T3DynamicToolItem(:final toolName) => (
+            toolName ?? 'Tool call',
+            Icons.build_outlined,
+          ),
+        T3WorkNoteItem(:final type) => switch (type) {
+            'checkpoint' => ('Checkpoint', Icons.flag_outlined),
+            'notification' => ('Notification', Icons.notifications_none),
+            'compaction' => ('Context compaction', Icons.compress),
+            _ => ('Provider handoff', Icons.swap_horiz),
+          },
         T3ReasoningItem() => ('Reasoning', Icons.psychology_outlined),
         T3CommandExecutionItem() => ('Command execution', Icons.terminal),
         T3FileChangeItem() => ('File change', Icons.edit_document),
@@ -52,6 +68,20 @@ class T3TurnItemTile extends StatelessWidget {
         T3SubagentItem() => ('Subagent', Icons.hub_outlined),
         _ => null,
       };
+
+  static const _maxDisplayCharacters = 4000;
+
+  /// Tool payloads can be megabytes of command output; show a bounded preview.
+  static String? _display(Object? value) {
+    if (value == null) return null;
+    final text = value is String
+        ? value
+        : const JsonEncoder.withIndent('  ').convert(value);
+    if (text.trim().isEmpty) return null;
+    return text.length <= _maxDisplayCharacters
+        ? text
+        : '${text.substring(0, _maxDisplayCharacters)}\n…';
+  }
 
   Widget _details(List<Widget> children) {
     final (label, icon) = _activityPresentation(item)!;
@@ -165,6 +195,17 @@ class T3TurnItemTile extends StatelessWidget {
           SelectableText(subagent.prompt),
           if (subagent.progress case final progress?) SelectableText(progress),
           if (subagent.result case final result?) SelectableText(result),
+        ]),
+      T3DynamicToolItem(:final input, :final output, :final outputOmitted) =>
+        _details([
+          if (_display(input) case final text?) _CodeText(text),
+          if (_display(output) case final text?)
+            _CodeText(text)
+          else if (outputOmitted)
+            const Text('Output omitted'),
+        ]),
+      T3WorkNoteItem(:final summary) => _details([
+          if (summary != null) SelectableText(summary),
         ]),
       T3ApprovalRequestItem() => T3ApprovalCard(
           item: item,

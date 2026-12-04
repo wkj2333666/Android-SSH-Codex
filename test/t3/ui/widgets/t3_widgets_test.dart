@@ -56,6 +56,10 @@ T3RuntimeRequest _request(
       ...response,
     });
 
+const _messageCapability = {
+  'responseCapability': {'type': 'message'},
+};
+
 T3ApprovalRequestItem _approval({
   String id = 'approval-1',
   List<Map<String, Object?>> options = const [],
@@ -69,11 +73,15 @@ T3ApprovalRequestItem _approval({
       'options': options,
     }) as T3ApprovalRequestItem;
 
-T3UserInputRequestItem _userInput(List<Map<String, Object?>> questions) =>
+T3UserInputRequestItem _userInput(
+  List<Map<String, Object?>> questions, {
+  String? responseMode,
+}) =>
     _item('user_input_request', {
       'status': 'waiting',
       'requestId': 'input-1',
       'questions': questions,
+      if (responseMode != null) 'responseMode': responseMode,
     }) as T3UserInputRequestItem;
 
 const _singleQuestion = {
@@ -566,6 +574,124 @@ void main() {
     expect(find.text('Dismiss'), findsNothing);
   });
 
+  testWidgets('tool calls and work notes expand with bounded details',
+      (tester) async {
+    final huge = 'x' * 10000;
+    final tool = _item('dynamic_tool', {
+      'toolName': 'ssh-bridge.remote_run',
+      'input': {'host': 'dev', 'command': 'ls'},
+      'output': {'content': huge},
+    });
+    await _pumpCard(tester, T3TurnItemTile(item: tool));
+    expect(find.text('ssh-bridge.remote_run'), findsOneWidget);
+    await _tap(tester, find.text('ssh-bridge.remote_run'));
+    expect(find.textContaining('"command": "ls"'), findsOneWidget);
+    expect(find.textContaining(huge), findsNothing);
+    expect(find.textContaining('…'), findsOneWidget);
+
+    final omitted = _item('dynamic_tool', {
+      'id': 'tool-omitted',
+      'title': 'Remote Run',
+      'toolName': 'x',
+      'input': {'a': 1},
+      'outputOmitted': true,
+    });
+    await _pumpCard(tester, T3TurnItemTile(item: omitted));
+    await _tap(tester, find.text('Remote Run'));
+    expect(find.text('Output omitted'), findsOneWidget);
+
+    final note = _item('notification', {
+      'id': 'note-1',
+      'summary': 'Command finished',
+    });
+    await _pumpCard(tester, T3TurnItemTile(item: note));
+    await _tap(tester, find.text('Notification'));
+    expect(_selectable('Command finished'), findsOneWidget);
+  });
+
+  test('routine tool failures group, real failures stay visible', () {
+    T3TurnItem item(String type, String status,
+            [Map<String, Object?> extra = const {}]) =>
+        _item(type, {'status': status, ...extra});
+
+    for (final status in ['completed', 'failed', 'cancelled', 'interrupted']) {
+      expect(
+        T3TurnItemTile.groupedActivityLabel(item('dynamic_tool', status)),
+        'Tool call',
+        reason: 'dynamic_tool $status',
+      );
+      expect(
+        T3TurnItemTile.groupedActivityLabel(item('compaction', status)),
+        'Context compaction',
+        reason: 'compaction $status',
+      );
+    }
+    expect(
+      T3TurnItemTile.groupedActivityLabel(
+          item('dynamic_tool', 'completed', {'toolName': 'view_image'})),
+      'view_image',
+    );
+    for (final (type, label) in [
+      ('checkpoint', 'Checkpoint'),
+      ('notification', 'Notification'),
+      ('handoff', 'Provider handoff'),
+    ]) {
+      expect(
+          T3TurnItemTile.groupedActivityLabel(item(type, 'completed')), label);
+    }
+    expect(
+        T3TurnItemTile.groupedActivityLabel(
+            item('command_execution', 'failed', {'input': 'ls'})),
+        isNull);
+  });
+
+  testWidgets('user input only offers Dismiss when the agent can go on',
+      (tester) async {
+    final item = _userInput([_singleQuestion]);
+    Future<void> pump(T3RuntimeRequest request, {T3UserInputRequestItem? it}) =>
+        _pumpCard(
+          tester,
+          T3UserInputCard(
+            item: it ?? item,
+            runtimeRequest: request,
+            onRespond: (_, __) async {},
+            onDismiss: (_) async {},
+          ),
+        );
+
+    await pump(_request(item.requestId, 'user_input', response: {
+      'responseCapability': {
+        'type': 'live',
+        'providerSessionId': 'session-1',
+      },
+    }));
+    expect(find.text('Dismiss'), findsNothing);
+    expect(find.textContaining('Answer it, or stop the turn'), findsOneWidget);
+    expect(find.text('Submit'), findsOneWidget);
+
+    await pump(_request(item.requestId, 'user_input', response: {
+      'responseCapability': {
+        'type': 'not_resumable',
+        'reason': 'Provider session ended',
+      },
+    }));
+    expect(find.text('Dismiss'), findsNothing);
+
+    await pump(_request(item.requestId, 'user_input'));
+    expect(find.text('Dismiss'), findsNothing);
+
+    await pump(
+        _request(item.requestId, 'user_input', response: _messageCapability));
+    expect(find.text('Dismiss'), findsOneWidget);
+    expect(find.textContaining('Answer it, or stop the turn'), findsNothing);
+
+    await pump(
+      _request(item.requestId, 'user_input'),
+      it: _userInput([_singleQuestion], responseMode: 'message'),
+    );
+    expect(find.text('Dismiss'), findsOneWidget);
+  });
+
   testWidgets('user input restores controls after submit and dismiss failures',
       (tester) async {
     final item = _userInput([_singleQuestion]);
@@ -575,7 +701,11 @@ void main() {
       tester,
       T3UserInputCard(
         item: item,
-        runtimeRequest: _request(item.requestId, 'user_input'),
+        runtimeRequest: _request(
+          item.requestId,
+          'user_input',
+          response: _messageCapability,
+        ),
         onRespond: (_, __) => submission.future,
         onDismiss: (id) async {
           dismissals.add(id);

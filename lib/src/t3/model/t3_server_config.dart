@@ -92,6 +92,8 @@ final class T3Wire {
   static Map<String, Object?> freezeObject(Map<String, Object?> json) =>
       Map.unmodifiable(json.map((key, value) => MapEntry(key, _freeze(value))));
 
+  static Object? freezeValue(Object? value) => _freeze(value);
+
   static Object? _freeze(Object? value) => switch (value) {
         Map<String, Object?>() => freezeObject(value),
         List<Object?>() => List<Object?>.unmodifiable(value.map(_freeze)),

@@ -860,6 +860,40 @@ void main() {
         find.byKey(const ValueKey('reason-2')).hitTestable(), findsOneWidget);
   });
 
+  _testApp('collapses tool calls, notes and failed tool calls into one group',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(tester, items: [
+      {
+        ...turnItem('dynamic_tool', id: 'tool-1', ordinal: 1),
+        'toolName': 'ssh-bridge.remote_run',
+        'input': {'command': 'ls'},
+        'output': {'content': 'ok'},
+      },
+      {
+        ...turnItem('dynamic_tool', id: 'tool-2', ordinal: 2),
+        'toolName': 'ssh-bridge.remote_read',
+        'status': 'failed',
+      },
+      {
+        ...turnItem('checkpoint', id: 'checkpoint-1', ordinal: 3),
+        'files': <Object?>[],
+      },
+      {
+        ...turnItem('notification', id: 'note-1', ordinal: 4),
+        'summary': 'Command finished',
+      },
+      _assistant('reply', 5, 'Done'),
+    ]);
+
+    expect(find.byType(TimelineActivityPanel), findsOneWidget);
+    expect(find.text('4 work events'), findsOneWidget);
+    expect(find.text('Unsupported turn item'), findsNothing);
+    expect(find.byType(T3TurnItemTile), findsOneWidget);
+    await _tap(tester, '4 work events');
+    expect(find.text('ssh-bridge.remote_read'), findsOneWidget);
+  });
+
   _testApp('errors, interruptions and failed tools stay outside work groups',
       (tester, server) async {
     await server.mountWorkspace(tester);
@@ -1016,7 +1050,12 @@ void main() {
         },
         _reasoning('after-input', 2),
       ],
-      requests: [_runtimeRequest('input-1', kind: 'user_input')],
+      requests: [
+        {
+          ..._runtimeRequest('input-1', kind: 'user_input'),
+          'responseCapability': {'type': 'message'},
+        },
+      ],
     );
     expect(find.byType(TimelineActivityPanel), findsNWidgets(2));
     await tester.enterText(_field('Answer'), 'Unit tests');

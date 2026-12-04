@@ -39,6 +39,12 @@ sealed class T3TurnItem {
       'approval_request' => T3ApprovalRequestItem._(wire),
       'user_input_request' => T3UserInputRequestItem._(wire),
       'subagent' => T3SubagentItem._(wire),
+      'dynamic_tool' => T3DynamicToolItem._(wire),
+      'checkpoint' ||
+      'notification' ||
+      'compaction' ||
+      'handoff' =>
+        T3WorkNoteItem._(wire),
       'error' => T3ErrorItem._(wire),
       'system_notice' => T3SystemNoticeItem._(wire),
       'run_interrupt_request' ||
@@ -284,6 +290,41 @@ final class T3SubagentItem extends T3TurnItem {
   final String prompt;
   final String? progress;
   final String? result;
+}
+
+/// An MCP, integration or provider tool call.
+final class T3DynamicToolItem extends T3TurnItem {
+  T3DynamicToolItem._(super.wire)
+      : toolName = wire.nullable<String>('toolName', optional: true),
+        input = T3Wire.freezeValue(wire.json['input']),
+        output = T3Wire.freezeValue(wire.json['output']),
+        outputOmitted =
+            wire.nullable<bool>('outputOmitted', optional: true) ?? false,
+        super._();
+
+  final String? toolName;
+  final Object? input;
+  final Object? output;
+  final bool outputOmitted;
+}
+
+/// Bookkeeping that belongs with the work log: checkpoints, background
+/// notifications, context compaction and provider handoffs.
+final class T3WorkNoteItem extends T3TurnItem {
+  T3WorkNoteItem._(super.wire)
+      : summary = _summary(wire),
+        super._();
+
+  final String? summary;
+
+  static String? _summary(T3Wire wire) => switch (wire.json) {
+        {'summary': final String summary} when summary.trim().isNotEmpty =>
+          summary,
+        {'detail': final String detail} when detail.trim().isNotEmpty => detail,
+        {'files': final List<Object?> files} when files.isNotEmpty =>
+          '${files.length} changed ${files.length == 1 ? 'file' : 'files'}',
+        _ => null,
+      };
 }
 
 final class T3ErrorItem extends T3TurnItem {
