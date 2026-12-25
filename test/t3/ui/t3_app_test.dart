@@ -22,6 +22,7 @@ import 'package:android_ssh_codex/src/t3/ui/widgets/t3_model_picker_sheet.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_port_forwards_sheet.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_provider_badge.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_queue_panel.dart';
+import 'package:android_ssh_codex/src/t3/ui/widgets/t3_subagents_sheet.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_turn_item_tile.dart';
 import 'package:android_ssh_codex/src/transport/download_queue.dart';
 import 'package:android_ssh_codex/src/transport/ssh_connector.dart';
@@ -43,6 +44,7 @@ const _subscribeThread = 'orchestration.subscribeThread';
 const _dispatchCommand = 'orchestration.dispatchCommand';
 const _archivedSnapshot = 'orchestration.getArchivedShellSnapshot';
 const _fullThreadDiff = 'orchestration.getFullThreadDiff';
+const _threadFamily = 'orchestration.getThreadFamily';
 const _promptSuggestion = 'orchestration.subscribePromptSuggestion';
 const _commandOutput = 'orchestration.subscribeCommandOutput';
 const _createProject = 'projects.createNew';
@@ -239,7 +241,7 @@ void main() {
         await tester.pump();
         expect(find.text('Root discussion'), findsOneWidget);
         expect(find.text('Fork discussion'), findsOneWidget);
-        expect(find.text('Subagent discussion'), findsNothing);
+        expect(find.text('Subagent discussion'), findsOneWidget);
         expect(find.text('Side chat discussion'), findsNothing);
         expect(find.text('Workflow step discussion'), findsNothing);
       }
@@ -272,6 +274,150 @@ void main() {
     expect(tester.widget<T3ThreadView>(find.byType(T3ThreadView)).thread?.id,
         'subagent');
   });
+
+  _testApp('opens an encoded Markdown thread link and returns to its parent', (
+    tester,
+    server,
+  ) async {
+    const childId = 'thread:delegated-task:command%3Amcp%3A123';
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(
+      tester,
+      items: [_assistant('link', 1, '[W14](t3-thread://v2/env-1/$childId)')],
+    );
+
+    await _tapMarkdownLink(tester, 'W14');
+    await _finishAnimations(tester);
+    expect(server.socket.payload(_subscribeThread)['threadId'], childId);
+    server.socket.chunk(_subscribeThread, [
+      _threadSnapshot(id: childId, title: 'Delegated thread'),
+    ]);
+    await _finishAnimations(tester);
+    expect(find.text('Delegated thread'), findsOneWidget);
+    expect(find.byKey(const Key('t3-subagent-parent-bar')), findsOneWidget);
+    await _tap(tester, 'Back to Codex thread');
+    expect(server.socket.payload(_subscribeThread)['threadId'], 'thread-1');
+    expect(find.byKey(const Key('t3-subagent-parent-bar')), findsNothing);
+  });
+
+  _testApp('reports cross-environment thread links and stays connected', (
+    tester,
+    server,
+  ) async {
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(
+      tester,
+      items: [
+        _assistant(
+          'link',
+          1,
+          '[Remote thread](t3-thread://v2/other-env/thread-x)',
+        ),
+      ],
+    );
+
+    await _tapMarkdownLink(tester, 'Remote thread');
+    await _finishAnimations(tester);
+    expect(find.byType(SnackBar), findsOneWidget);
+    expect(
+      find.textContaining(
+        'This thread link belongs to another T3 environment.',
+      ),
+      findsOneWidget,
+    );
+    expect(server.controller.isConnected, isTrue);
+    expect(server.controller.activeThreadId, 'thread-1');
+  });
+
+  _testApp('nests subagents in the wide sidebar and returns via system Back', (
+    tester,
+    server,
+  ) async {
+    tester.view.physicalSize = const Size(800, 800);
+    await server.mountWorkspace(tester);
+    server.socket.chunk(_subscribeShell, [
+      {
+        'kind': 'thread.updated',
+        'sequence': 9,
+        'location': 'active',
+        'thread': _subagentThread('child', 'Running review', running: true),
+      },
+    ]);
+    await _finishAnimations(tester);
+    final child = find.widgetWithText(ListTile, 'Running review');
+    final parent = find.text('Codex thread');
+    expect(
+      tester.getTopLeft(child).dy,
+      greaterThan(tester.getTopLeft(parent).dy),
+    );
+    expect(
+      find.descendant(
+        of: child,
+        matching: find.byIcon(Icons.subdirectory_arrow_right),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: child,
+        matching: find.byType(CircularProgressIndicator),
+      ),
+      findsOneWidget,
+    );
+
+    await _tapFinder(tester, child);
+    expect(server.socket.payload(_subscribeThread)['threadId'], 'child');
+    expect(tester.widget<ListTile>(child).selected, isTrue);
+    expect(find.text('Back to Codex thread'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await _finishAnimations(tester);
+    expect(server.socket.payload(_subscribeThread)['threadId'], 'thread-1');
+    expect(find.byKey(const Key('t3-subagent-parent-bar')), findsNothing);
+  });
+
+  _testApp(
+    'opens running subagent chips and loads the full family in the sheet',
+    (tester, server) async {
+      await server.mountWorkspace(tester);
+      final running = _subagentThread('child', 'Running review', running: true);
+      server.socket.chunk(_subscribeShell, [
+        {
+          'kind': 'thread.updated',
+          'sequence': 9,
+          'location': 'active',
+          'thread': running,
+        },
+      ]);
+      await _finishAnimations(tester);
+      await server.openExistingThread(tester);
+
+      final strip = find.byKey(const Key('t3-active-subagents-strip'));
+      final chip = find.descendant(
+        of: strip,
+        matching: find.widgetWithText(ActionChip, 'Running review'),
+      );
+      await _tapFinder(tester, chip);
+      expect(server.socket.payload(_subscribeThread)['threadId'], 'child');
+      await _tap(tester, 'Back to Codex thread');
+
+      server.socket.family = [
+        running,
+        _subagentThread('completed', 'Completed review'),
+      ];
+      await _tapTooltip(tester, 'Subagents');
+      final sheet = find.byType(T3SubagentsSheet);
+      expect(sheet, findsOneWidget);
+      expect(server.socket.payload(_threadFamily), {'threadId': 'thread-1'});
+      final completed = find.descendant(
+        of: sheet,
+        matching: find.text('Completed review'),
+      );
+      await _tapFinder(tester, completed);
+      expect(sheet, findsNothing);
+      expect(server.socket.payload(_subscribeThread)['threadId'], 'completed');
+      expect(find.text('Back to Codex thread'), findsOneWidget);
+    },
+  );
 
   _testApp('steers, edits, cancels and resumes from the thread queue panel',
       (tester, server) async {
@@ -874,14 +1020,30 @@ void main() {
         'origin': 'app_owned',
         'driver': 'codex',
         'providerInstanceId': 'codex',
-        'childThreadId': 'thread-2',
-        'prompt': 'Review the changes',
+        'childThreadId': null,
+        'prompt': '',
+        'promptOmitted': true,
         'result': null,
       },
     ]);
     final projection = snapshot['projection'] as Map<String, Object?>;
     final thread = projection['thread'] as Map<String, Object?>;
     thread['interactionMode'] = 'plan';
+    projection['subagents'] = [
+      {
+        'id': 'subagent-1',
+        'threadId': 'thread-1',
+        'parentNodeId': 'node-1',
+        'origin': 'app_owned',
+        'driver': 'codex',
+        'providerInstanceId': 'codex',
+        'childThreadId': 'thread-2',
+        'title': 'Review subagent',
+        'prompt': 'Review the changes',
+        'status': 'completed',
+        'result': 'Review finished',
+      },
+    ];
     await server.openExistingThread(tester, snapshot: snapshot);
     final socket = server.socket;
 
@@ -923,7 +1085,7 @@ void main() {
               'sourcePlanRef', {'threadId': 'thread-1', 'planId': 'plan-1'}),
         ));
 
-    await _tap(tester, '2 work events');
+    await _tap(tester, '1 work event');
     await _tap(tester, 'Command execution');
     expect(socket.payload(_commandOutput),
         {'threadId': 'thread-1', 'itemId': 'command-1'});
@@ -938,8 +1100,7 @@ void main() {
     await _finishAnimations(tester);
     expect(
         find.text('Live command output', findRichText: true), findsOneWidget);
-    await _tap(tester, 'Subagent');
-    await _tap(tester, 'Open child thread');
+    await _tap(tester, 'Review subagent');
     expect(socket.payload(_subscribeThread)['threadId'], 'thread-2');
   });
 
@@ -1991,7 +2152,7 @@ final class _Server {
     ),
     httpRequests: (
       descriptor: (_) async => const T3EnvironmentDescriptor(
-            environmentId: 'build',
+            environmentId: 'env-1',
             label: 'Build environment',
             serverVersion: '0.1.13',
             orchestrationProtocolVersion: 2,
@@ -2219,6 +2380,7 @@ final class _Socket extends Fake implements WebSocketChannel {
   int _attachmentIds = 0;
   final deletedAttachments = <String>[];
   List<Map<String, Object?>> archived = [];
+  List<Map<String, Object?>> family = [];
 
   @override
   final Future<void> ready = Future.value();
@@ -2301,6 +2463,7 @@ final class _Socket extends Fake implements WebSocketChannel {
           'projects': [_project('project-1', 'App project')],
           'threads': archived,
         },
+      _threadFamily => {'threads': family},
       _fullThreadDiff => {
           'threadId': payload(_fullThreadDiff)['threadId'],
           'fromTurnCount': 0,
@@ -2384,7 +2547,7 @@ Map<String, Object?> _provider(
 
 Map<String, Object?> _serverConfig({bool withProviderOptions = false}) => {
       'environment': {
-        'environmentId': 'build',
+        'environmentId': 'env-1',
         'label': 'Build environment',
         'serverVersion': '0.1.13',
       },
@@ -2436,6 +2599,21 @@ Map<String, Object?> _shellThread(
           ? {'id': 'approval-1', 'kind': 'command', 'createdAt': timestamp}
           : null,
       'latestVisibleMessage': null,
+    };
+
+Map<String, Object?> _subagentThread(
+  String id,
+  String title, {
+  bool running = false,
+}) =>
+    {
+      ..._shellThread(id, title, _codex),
+      if (running) 'activityRunStatus': 'running',
+      'lineage': {
+        'parentThreadId': 'thread-1',
+        'rootThreadId': 'thread-1',
+        'relationshipToParent': 'subagent',
+      },
     };
 
 final _shellSnapshot = <String, Object?>{

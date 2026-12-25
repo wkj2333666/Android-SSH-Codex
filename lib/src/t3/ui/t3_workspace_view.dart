@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../diagnostics.dart';
@@ -289,8 +291,11 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
   Widget build(BuildContext context) {
     final wide = isWideWorkspace(context);
     final threadId = _controller.activeThreadId;
-    final thread = _controller.activeThreadState.projection?.thread ??
-        _controller.shellState.threads[threadId];
+    final thread = threadId == null ? null : _controller.threadById(threadId);
+    void navigateBack() => unawaited(
+          _perform(
+              'return to parent thread', _controller.navigateBackFromThread),
+        );
 
     return SafeArea(
       child: Row(
@@ -304,9 +309,9 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
             Expanded(
               key: ValueKey(threadId),
               child: PopScope(
-                canPop: wide,
+                canPop: wide && !_controller.canNavigateToParent,
                 onPopInvokedWithResult: (didPop, _) {
-                  if (!didPop && !wide) _controller.clearActiveThread();
+                  if (!didPop) navigateBack();
                 },
                 child: Column(
                   children: [
@@ -316,7 +321,7 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
                         controller: _controller,
                         threadId: threadId,
                         thread: thread,
-                        onBack: wide ? null : _controller.clearActiveThread,
+                        onBack: wide ? null : navigateBack,
                         onOpenWebUi: () => widget.onOpenWebUi(threadId),
                         onOpenExternalUrl: widget.onOpenExternalUrl,
                         pickAttachment: widget.pickAttachment,
@@ -597,25 +602,42 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
         }
         final thread = threads[index - 1];
         final provider = providers[thread.providerInstanceId];
-        return _ThreadRow(
+        final canOpen = _controller.isConnected && !_creating;
+        return Column(
           key: ValueKey(thread.id),
-          thread: thread,
-          providerLabel: provider == null
-              ? null
-              : t3AgentLabel(provider, providers.values),
-          projectTitle: showRecent
-              ? _controller.projectById(thread.projectId)?.title
-              : null,
-          selected: thread.id == _controller.activeThreadId,
-          onTap: _controller.isConnected && !_creating
-              ? () => _perform(
-                    'open thread',
-                    () => _controller.selectThread(thread.id),
-                  )
-              : null,
-          onAction: _controller.isConnected
-              ? (action) => _threadAction(action, thread)
-              : null,
+          children: [
+            _ThreadRow(
+              thread: thread,
+              providerLabel: provider == null
+                  ? null
+                  : t3AgentLabel(provider, providers.values),
+              projectTitle: showRecent
+                  ? _controller.projectById(thread.projectId)?.title
+                  : null,
+              selected: thread.id == _controller.activeThreadId,
+              onTap: canOpen
+                  ? () => _perform(
+                        'open thread',
+                        () => _controller.selectThread(thread.id),
+                      )
+                  : null,
+              onAction: _controller.isConnected
+                  ? (action) => _threadAction(action, thread)
+                  : null,
+            ),
+            for (final child in _controller.activeSubagentsForParent(thread.id))
+              _SubagentChildRow(
+                key: ValueKey(child.id),
+                child: child,
+                selected: child.id == _controller.activeThreadId,
+                onTap: canOpen
+                    ? () => _perform(
+                          'open subagent',
+                          () => _controller.selectThread(child.id),
+                        )
+                    : null,
+              ),
+          ],
         );
       },
     );
@@ -635,7 +657,6 @@ class _ThreadRow extends StatelessWidget {
     required this.selected,
     required this.onTap,
     required this.onAction,
-    super.key,
   });
 
   final T3ThreadShell thread;
@@ -739,6 +760,51 @@ class _ThreadRow extends StatelessWidget {
             child: Text('Delete'),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _SubagentChildRow extends StatelessWidget {
+  const _SubagentChildRow({
+    required this.child,
+    required this.selected,
+    required this.onTap,
+    super.key,
+  });
+
+  final T3ThreadShell child;
+  final bool selected;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final running = child.activeRunStatus != null;
+    return Padding(
+      padding: const EdgeInsets.only(left: 28),
+      child: ListTile(
+        dense: true,
+        selected: selected,
+        selectedTileColor: colors.secondaryContainer,
+        onTap: onTap,
+        leading: Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: 6,
+          children: [
+            Icon(
+              Icons.subdirectory_arrow_right,
+              size: 16,
+              color: colors.outline,
+            ),
+            WorkspaceActivityIcon(
+              running: running,
+              color: running ? colors.primary : colors.outline,
+            ),
+          ],
+        ),
+        title: Text(child.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        trailing: T3ProviderBadge(providerInstanceId: child.providerInstanceId),
       ),
     );
   }
