@@ -459,8 +459,12 @@ final class T3SubagentItem extends T3TurnItem {
         providerInstanceId = wire.id('providerInstanceId'),
         childThreadId = wire.nullable<String>('childThreadId'),
         prompt = wire.required<String>('prompt'),
+        promptOmitted =
+            wire.nullable<bool>('promptOmitted', optional: true) ?? false,
         progress = wire.nullable<String>('progress', optional: true),
         result = wire.nullable<String>('result'),
+        resultOmitted =
+            wire.nullable<bool>('resultOmitted', optional: true) ?? false,
         super._();
 
   final String subagentId;
@@ -469,8 +473,10 @@ final class T3SubagentItem extends T3TurnItem {
   final String providerInstanceId;
   final String? childThreadId;
   final String prompt;
+  final bool promptOmitted;
   final String? progress;
   final String? result;
+  final bool resultOmitted;
 }
 
 /// An MCP, integration or provider tool call.

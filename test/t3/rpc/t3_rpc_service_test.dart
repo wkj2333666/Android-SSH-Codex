@@ -61,6 +61,23 @@ void main() {
     expect(await Future.wait(responses), output);
   });
 
+  test('requests the family for a thread', () async {
+    final family = service.getThreadFamily('thread-1');
+    final request = channel.sent.single;
+    expect(request['tag'], 'orchestration.getThreadFamily');
+    expect(request['payload'], {'threadId': 'thread-1'});
+
+    const result = {'rootThreadId': 'thread-1'};
+    channel.receive([
+      {
+        '_tag': 'Exit',
+        'requestId': request['id'],
+        'exit': {'_tag': 'Success', 'value': result},
+      },
+    ]);
+    expect(await family, result);
+  });
+
   test('mints an attachment upload slot and accepts a void delete', () async {
     const payload = {
       'type': 'file',

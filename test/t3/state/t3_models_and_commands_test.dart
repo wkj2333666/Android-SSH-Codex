@@ -1,5 +1,6 @@
 import 'package:android_ssh_codex/src/t3/model/t3_commands.dart';
 import 'package:android_ssh_codex/src/t3/model/t3_server_config.dart';
+import 'package:android_ssh_codex/src/t3/model/t3_shell_models.dart';
 import 'package:android_ssh_codex/src/t3/model/t3_thread_models.dart';
 import 'package:android_ssh_codex/src/t3/model/t3_turn_item.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -63,6 +64,74 @@ const _threadCreated = {
 };
 
 void main() {
+  test('decodes delegated task lineage in shell and projection threads', () {
+    const id = 'thread:delegated-task:command%3Amcp%3A'
+        '077bf7af-c89a-40d3-9bea-1bc2e2106563%3Adelegate-task%3A'
+        't3-android-w14-models-rpc-v1';
+    const thread = <String, Object?>{
+      'id': id,
+      'projectId': 'project-1',
+      'title': 'W14 models and RPC',
+      'providerInstanceId': 'codex',
+      'modelSelection': modelSelection,
+      'runtimeMode': 'approval-required',
+      'interactionMode': 'default',
+      'branch': 't3/android-w14-models-rpc',
+      'worktreePath': null,
+      'createdAt': timestamp,
+      'updatedAt': timestamp,
+      'archivedAt': null,
+      'settledAt': null,
+      'status': 'running',
+      'pendingRuntimeRequest': null,
+      'latestVisibleMessage': null,
+    };
+    const lineage = {
+      'parentThreadId': 'thread-parent',
+      'rootThreadId': 'thread-root',
+      'relationshipToParent': 'subagent',
+      'sideChat': false,
+      'workflowStep': false,
+    };
+    const delegatedThread = {...thread, 'lineage': lineage};
+    for (final shell in [
+      T3ThreadShell.fromJson(delegatedThread),
+      T3ThreadShell.fromProjectionJson(delegatedThread),
+    ]) {
+      expect(shell.id, id);
+      expect(shell.parentThreadId, 'thread-parent');
+      expect(shell.rootThreadId, 'thread-root');
+      expect(shell.relationshipToParent, 'subagent');
+      expect(shell.isSubagent, isTrue);
+      expect(shell.isListed, isFalse);
+    }
+
+    for (final shell in [
+      T3ThreadShell.fromJson(thread),
+      T3ThreadShell.fromJson({...thread, 'lineage': null}),
+    ]) {
+      expect(shell.parentThreadId, isNull);
+      expect(shell.rootThreadId, isNull);
+      expect(shell.relationshipToParent, isNull);
+      expect(shell.isSubagent, isFalse);
+      expect(shell.isListed, isTrue);
+    }
+
+    expect(
+      () => T3ThreadShell.fromJson({
+        ...thread,
+        'lineage': {...lineage, 'rootThreadId': 1},
+      }),
+      throwsA(
+        isA<T3SchemaException>().having(
+          (error) => error.path,
+          'path',
+          'ThreadShell.lineage.rootThreadId',
+        ),
+      ),
+    );
+  });
+
   test('ServerConfig decodes Codex and Antigravity from the tagged wire layout',
       () {
     final config = T3ServerConfig.fromJson({
@@ -267,7 +336,7 @@ void main() {
     expect(command.input, startsWith('dart format'));
     expect(command.exitCode, 0);
 
-    final subagent = T3TurnItem.fromJson({
+    final subagentPayload = {
       ...turnItem('subagent'),
       'subagentId': 'agent-node-1',
       'origin': 'app_owned',
@@ -276,9 +345,30 @@ void main() {
       'childThreadId': 'child-thread-1',
       'prompt': 'Review the tests',
       'result': 'Review complete',
-    }) as T3SubagentItem;
+    };
+    final subagent = T3TurnItem.fromJson(subagentPayload) as T3SubagentItem;
     expect(subagent.childThreadId, 'child-thread-1');
     expect(subagent.result, 'Review complete');
+    expect(subagent.promptOmitted, isFalse);
+    expect(subagent.resultOmitted, isFalse);
+
+    final omittedPrompt = T3TurnItem.fromJson({
+      ...subagentPayload,
+      'prompt': '',
+      'promptOmitted': true,
+      'resultOmitted': null,
+    }) as T3SubagentItem;
+    expect(omittedPrompt.promptOmitted, isTrue);
+    expect(omittedPrompt.resultOmitted, isFalse);
+
+    final omittedResult = T3TurnItem.fromJson({
+      ...subagentPayload,
+      'promptOmitted': null,
+      'result': null,
+      'resultOmitted': true,
+    }) as T3SubagentItem;
+    expect(omittedResult.promptOmitted, isFalse);
+    expect(omittedResult.resultOmitted, isTrue);
 
     final unknown = T3TurnItem.fromJson({
       ...turnItem('future_item'),
