@@ -44,6 +44,17 @@ T3TurnItem _item(String type, Map<String, Object?> payload) =>
       ...payload,
     });
 
+T3TurnItem _subagent(Map<String, Object?> fields) => _item('subagent', {
+      'subagentId': 'subagent-1',
+      'origin': 'app_owned',
+      'driver': 'codex',
+      'providerInstanceId': 'codex',
+      'childThreadId': null,
+      'prompt': '',
+      'result': null,
+      ...fields,
+    });
+
 T3RuntimeRequest _request(
   String id,
   String kind, {
@@ -548,8 +559,9 @@ void main() {
     expect(find.text('Open in T3 Web UI'), findsNothing);
   });
 
-  testWidgets('thread creation, fork and subagent actions open their targets',
-      (tester) async {
+  testWidgets('thread creation, fork and subagent actions open their targets', (
+    tester,
+  ) async {
     final fork = _item('fork', {
       'source': {'type': 'node'},
       'targetThreadId': 'fork-target',
@@ -559,23 +571,17 @@ void main() {
       'targetProviderInstanceId': 'codex',
       'targetModel': 'gpt-sol',
     });
-    final subagent = _item('subagent', {
-      'subagentId': 'subagent-1',
-      'origin': 'app_owned',
-      'driver': 'codex',
-      'providerInstanceId': 'codex',
+    final subagent = _subagent({
       'childThreadId': 'subagent-target',
       'prompt': 'Review the release notes',
-      'result': null,
     });
     final opened = <String>[];
-    Future<void> pump(T3TurnItem item) => _pumpCard(
-          tester,
-          T3TurnItemTile(item: item, onOpenThread: opened.add),
-        );
+    Future<void> pump(T3TurnItem item) =>
+        _pumpCard(tester, T3TurnItemTile(item: item, onOpenThread: opened.add));
 
     expect(T3TurnItemTile.groupedActivityLabel(fork), isNull);
     expect(T3TurnItemTile.groupedActivityLabel(created), isNull);
+    expect(T3TurnItemTile.groupedActivityLabel(subagent), isNull);
     await pump(fork);
     expect(find.text('fork-target'), findsOneWidget);
     expect(find.byIcon(Icons.call_split), findsOneWidget);
@@ -585,10 +591,132 @@ void main() {
     expect(find.byIcon(Icons.forum_outlined), findsOneWidget);
     await _tap(tester, find.byTooltip('Open thread'));
     await pump(subagent);
+    expect(find.byTooltip('Open child thread'), findsOneWidget);
+    expect(find.text('Show details'), findsOneWidget);
     await _tap(tester, find.text('Subagent'));
-    expect(_selectable('Thread subagent-target'), findsOneWidget);
-    await _tap(tester, find.text('Open child thread'));
     expect(opened, ['fork-target', 'created-target', 'subagent-target']);
+    expect(_selectable('Thread subagent-target'), findsNothing);
+    expect(find.text('Show details'), findsOneWidget);
+  });
+
+  testWidgets('subagent card restores fields from its projection record', (
+    tester,
+  ) async {
+    final opened = <String>[];
+    await _pumpCard(
+      tester,
+      T3TurnItemTile(
+        item: _subagent({'title': '  '}),
+        subagentRecord: const {
+          'title': 'Review fixtures',
+          'prompt': 'Prompt from the record',
+          'result': 'Result from the record',
+          'childThreadId': 'record-thread',
+        },
+        onOpenThread: opened.add,
+      ),
+    );
+
+    expect(find.text('Review fixtures'), findsOneWidget);
+    expect(find.text('Result from the record'), findsOneWidget);
+    await _tap(tester, find.byTooltip('Open child thread'));
+    expect(opened, ['record-thread']);
+
+    await _tap(tester, find.text('Show details'));
+    expect(_selectable('Prompt from the record'), findsOneWidget);
+    expect(_selectable('Result from the record'), findsOneWidget);
+    expect(_selectable('Thread record-thread'), findsOneWidget);
+  });
+
+  testWidgets('subagent card previews progress and scrolls full item details', (
+    tester,
+  ) async {
+    final prompt = List.generate(40, (i) => 'Prompt line $i').join('\n');
+    const progress = 'Read fixtures\nRun checks\nReport results';
+    const result = 'The checks passed';
+    final opened = <String>[];
+    await _pumpCard(
+      tester,
+      T3TurnItemTile(
+        item: _subagent({
+          'title': 'Check fixtures',
+          'childThreadId': 'item-thread',
+          'prompt': prompt,
+          'progress': progress,
+          'result': result,
+        }),
+        subagentRecord: const {
+          'title': 'Record title',
+          'childThreadId': 'record-thread',
+          'prompt': 'Record prompt',
+          'result': 'Record result',
+        },
+        onOpenThread: opened.add,
+      ),
+    );
+
+    expect(find.text('Check fixtures'), findsOneWidget);
+    expect(find.text('Codex'), findsOneWidget);
+    final preview = tester.widget<Text>(find.text(progress));
+    expect(preview.maxLines, 2);
+    expect(preview.overflow, TextOverflow.ellipsis);
+    expect(_selectable(prompt), findsNothing);
+    await _tap(tester, find.text('Show details'));
+    final viewport = find.byType(SingleChildScrollView);
+    expect(tester.getSize(viewport).height, 280);
+    for (final detail in ['Thread item-thread', prompt, progress, result]) {
+      expect(
+        find.descendant(of: viewport, matching: _selectable(detail)),
+        findsOneWidget,
+      );
+    }
+
+    final openButton = find.text('Open child thread');
+    expect(openButton, findsOneWidget);
+    expect(openButton.hitTestable(), findsNothing);
+    await _tap(tester, openButton);
+    expect(opened, ['item-thread']);
+
+    await _tap(tester, find.text('Hide details'));
+    expect(viewport, findsNothing);
+    expect(find.text(progress), findsOneWidget);
+  });
+
+  testWidgets('subagent card shows the indicator for each status', (
+    tester,
+  ) async {
+    Future<void> pump(String status) async {
+      final item = _subagent({'status': status});
+      expect(T3TurnItemTile.groupedActivityLabel(item), isNull);
+      await _pumpCard(tester, T3TurnItemTile(item: item));
+      expect(find.text(status), findsOneWidget);
+      expect(find.byTooltip('Open child thread'), findsNothing);
+    }
+
+    final spinner = find.byType(CircularProgressIndicator);
+    for (final status in ['pending', 'running', 'waiting']) {
+      await pump(status);
+      expect(tester.getSize(spinner), const Size.square(18));
+      expect(tester.widget<CircularProgressIndicator>(spinner).strokeWidth, 2);
+    }
+    for (final (status, icon) in [
+      ('failed', Icons.error_outline),
+      ('completed', Icons.check_circle_outline),
+      ('interrupted', Icons.stop_circle_outlined),
+      ('cancelled', Icons.stop_circle_outlined),
+      ('idle', Icons.hub_outlined),
+    ]) {
+      await pump(status);
+      final indicator = find.byIcon(icon);
+      expect(indicator, findsOneWidget);
+      expect(spinner, findsNothing);
+      if (status == 'failed') {
+        expect(
+          tester.widget<Icon>(indicator).color,
+          Theme.of(tester.element(indicator)).colorScheme.error,
+        );
+      }
+    }
   });
 
   testWidgets('completed plan can be implemented and retried after an error',
@@ -813,20 +941,6 @@ void main() {
       }),
       'Todo list',
       find.text('Run tests'),
-    ),
-    (
-      _item('subagent', {
-        'subagentId': 'agent-1',
-        'origin': 'app_owned',
-        'driver': 'codex',
-        'providerInstanceId': 'codex',
-        'childThreadId': 'child-1',
-        'prompt': 'Review the fixtures',
-        'progress': 'Reviewing',
-        'result': 'Review complete',
-      }),
-      'Subagent',
-      _selectable('Review complete'),
     ),
   ];
 

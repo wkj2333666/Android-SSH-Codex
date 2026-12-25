@@ -46,6 +46,7 @@ class T3TurnItemTile extends StatelessWidget {
     this.onRespondFeedback,
     this.onOpenWebUi,
     this.onOpenThread,
+    this.subagentRecord,
     this.onImplementPlan,
     this.subscribeCommandOutput,
     super.key,
@@ -82,6 +83,7 @@ class T3TurnItemTile extends StatelessWidget {
   })? onRespondFeedback;
   final VoidCallback? onOpenWebUi;
   final void Function(String threadId)? onOpenThread;
+  final Map<String, Object?>? subagentRecord;
   final Future<void> Function(String threadId, String planId)? onImplementPlan;
   final Stream<T3CommandOutputFrame> Function(String threadId, String itemId)?
       subscribeCommandOutput;
@@ -116,7 +118,6 @@ class T3TurnItemTile extends StatelessWidget {
         T3FileSearchItem() => ('File search', Icons.find_in_page_outlined),
         T3WebSearchItem() => ('Web search', Icons.language),
         T3TodoListItem() => ('Todo list', Icons.checklist),
-        T3SubagentItem() => ('Subagent', Icons.hub_outlined),
         _ => null,
       };
 
@@ -264,21 +265,12 @@ class T3TurnItemTile extends StatelessWidget {
               ],
             ),
         ]),
-      final T3SubagentItem subagent => _details([
-          T3ProviderBadge(providerInstanceId: subagent.providerInstanceId),
-          if (subagent.childThreadId case final threadId?) ...[
-            SelectableText('Thread $threadId'),
-            if (onOpenThread case final openThread?)
-              TextButton.icon(
-                onPressed: () => openThread(threadId),
-                icon: const Icon(Icons.open_in_new),
-                label: const Text('Open child thread'),
-              ),
-          ],
-          SelectableText(subagent.prompt),
-          if (subagent.progress case final progress?) SelectableText(progress),
-          if (subagent.result case final result?) SelectableText(result),
-        ]),
+      T3SubagentItem() => _T3SubagentCard(
+          key: ValueKey((item.threadId, item.id)),
+          item: item,
+          record: subagentRecord,
+          onOpenThread: onOpenThread,
+        ),
       T3DynamicToolItem(:final input, :final output, :final outputOmitted) =>
         _details([
           if (_display(input) case final text?) _CodeText(text),
@@ -705,6 +697,166 @@ class _ThreadLinkTile extends StatelessWidget {
                 ),
         ),
       );
+}
+
+class _T3SubagentCard extends StatefulWidget {
+  const _T3SubagentCard({
+    required this.item,
+    required this.record,
+    required this.onOpenThread,
+    super.key,
+  });
+
+  final T3SubagentItem item;
+  final Map<String, Object?>? record;
+  final ValueChanged<String>? onOpenThread;
+
+  @override
+  State<_T3SubagentCard> createState() => _T3SubagentCardState();
+}
+
+class _T3SubagentCardState extends State<_T3SubagentCard> {
+  bool _expanded = false;
+
+  static String? _nonBlank(String? value) =>
+      value != null && value.trim().isNotEmpty ? value : null;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final item = widget.item;
+    final record = widget.record;
+    final title = _nonBlank(item.title) ??
+        _nonBlank(record?['title'] as String?) ??
+        'Subagent';
+    final childThreadId =
+        item.childThreadId ?? (record?['childThreadId'] as String?);
+    final prompt =
+        _nonBlank(item.prompt) ?? (record?['prompt'] as String? ?? '');
+    final result = _nonBlank(item.result) ?? (record?['result'] as String?);
+    final progress = item.progress;
+    final preview = _nonBlank(progress ?? result);
+    final isActive = const {
+      'pending',
+      'running',
+      'waiting',
+    }.contains(item.status);
+    final onOpenThread = widget.onOpenThread;
+    final openThread = childThreadId != null && onOpenThread != null
+        ? () => onOpenThread(childThreadId)
+        : null;
+
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          InkWell(
+            onTap: openThread,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+              child: Row(
+                spacing: 8,
+                children: [
+                  if (isActive)
+                    const SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  else
+                    Icon(
+                      switch (item.status) {
+                        'completed' => Icons.check_circle_outline,
+                        'failed' => Icons.error_outline,
+                        'interrupted' ||
+                        'cancelled' =>
+                          Icons.stop_circle_outlined,
+                        _ => Icons.hub_outlined,
+                      },
+                      size: 18,
+                      color: item.status == 'failed'
+                          ? theme.colorScheme.error
+                          : null,
+                    ),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          title,
+                          style: theme.textTheme.titleSmall,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        Wrap(
+                          spacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            T3ProviderBadge(
+                              providerInstanceId: item.providerInstanceId,
+                            ),
+                            Text(item.status, style: theme.textTheme.bodySmall),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (openThread != null)
+                    const Tooltip(
+                      message: 'Open child thread',
+                      child: Icon(Icons.chevron_right),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          if (!_expanded && preview != null)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Text(
+                preview,
+                style: theme.textTheme.bodySmall,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: TextButton(
+              onPressed: () => setState(() => _expanded = !_expanded),
+              child: Text(_expanded ? 'Hide details' : 'Show details'),
+            ),
+          ),
+          if (_expanded)
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 280),
+              child: SingleChildScrollView(
+                primary: false,
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 8,
+                  children: [
+                    if (childThreadId != null)
+                      SelectableText('Thread $childThreadId'),
+                    if (prompt.trim().isNotEmpty) SelectableText(prompt),
+                    if (progress != null) SelectableText(progress),
+                    if (result != null) SelectableText(result),
+                    if (openThread != null)
+                      TextButton.icon(
+                        onPressed: openThread,
+                        icon: const Icon(Icons.open_in_new),
+                        label: const Text('Open child thread'),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }
 
 class _T3PlanCard extends StatefulWidget {
