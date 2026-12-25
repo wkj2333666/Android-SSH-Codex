@@ -4,10 +4,13 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+import '../../attachment_media.dart';
 import '../../attachments.dart';
 import '../../connection_keep_alive.dart';
+import '../../connection_network.dart';
 import '../../diagnostics.dart';
 import '../../ports/port_discovery.dart';
 import '../../ports/port_forward.dart';
@@ -31,6 +34,7 @@ import '../rpc/t3_rpc_errors.dart';
 import '../rpc/t3_rpc_service.dart';
 import '../state/t3_shell_reducer.dart';
 import '../state/t3_thread_reducer.dart';
+import '../transport/t3_asset_loader.dart';
 import '../transport/t3_attachment_uploader.dart';
 import '../transport/t3_errors.dart';
 import '../transport/t3_http_auth_client.dart';
@@ -47,7 +51,7 @@ enum T3ConnectionStage {
   auth,
   websocket,
   config,
-  shell
+  shell,
 }
 
 final class T3ConnectionError {
@@ -79,6 +83,19 @@ typedef T3TunnelOpener = Future<T3Tunnel> Function({
 });
 typedef T3WebSocketOpener = WebSocketChannel Function(Uri uri);
 
+typedef T3RemoteFileReceiveFn = Future<int> Function({
+  required HostProfile profile,
+  required HostSecret secret,
+  required String? targetKey,
+  required String? jumpKey,
+  required String path,
+  required String destination,
+  required String purpose,
+  required int maxBytes,
+  required DownloadCancellation cancellation,
+  void Function(DownloadProgress)? onProgress,
+});
+
 typedef T3UploadAttachmentFn = Future<T3UploadedAttachment> Function({
   required Uri httpBaseUrl,
   required String accessToken,
@@ -107,6 +124,7 @@ final class T3AppController extends ChangeNotifier {
   T3AppController({
     ProfileStore? store,
     ConnectionKeepAlive? keepAlive,
+    ConnectionNetwork? network,
     SshConnector? sshConnector,
     T3SshConnectFn? sshConnect,
     T3RemoteDiscovery discovery = const T3RemoteDiscovery(),
@@ -116,10 +134,13 @@ final class T3AppController extends ChangeNotifier {
     T3WebSocketOpener? webSocketOpener,
     T3AttachmentUploader attachmentUploader = const T3AttachmentUploader(),
     T3UploadAttachmentFn? uploadAttachmentFn,
+    T3AssetLoader? assetLoader,
     Future<List<ListeningPort>> Function(SshConnection)?
         discoverListeningPortsFn,
     DownloadWorker? downloadWorker,
+    T3RemoteFileReceiveFn? remoteFileReceiveFn,
     Future<void> Function(DownloadEntry)? openDownloadFn,
+    void Function(String folder)? onDownloadFolderChanged,
     String Function()? idGenerator,
     DateTime Function()? clock,
     Timer Function(Duration, void Function())? reconnectTimer,
@@ -138,13 +159,18 @@ final class T3AppController extends ChangeNotifier {
         _openWebSocket = webSocketOpener ?? WebSocketChannel.connect,
         _attachmentUploader = attachmentUploader,
         _uploadAttachment = uploadAttachmentFn ?? attachmentUploader.upload,
+        _assetLoader = assetLoader ?? T3AssetLoader(),
         _discoverListeningPorts = discoverListeningPortsFn ??
             ((ssh) => discoverListeningPorts(ssh.client)),
         _openDownload = openDownloadFn ?? _openSavedDownload,
+        _receiveRemoteFileInWorker =
+            remoteFileReceiveFn ?? downloadSftpInWorker,
+        _onDownloadFolderChanged = onDownloadFolderChanged,
         _newId = idGenerator ?? _uuid,
         _clock = clock ?? (() => DateTime.now().toUtc()),
         _timer = reconnectTimer ?? Timer.new {
     _connectSsh = sshConnect ?? (sshConnector ?? SshConnector(_store)).connect;
+    _network = network ?? ConnectionNetwork(_onNetworkChanged);
     downloadQueue = DownloadQueue(
       downloadWorker ?? _publishQueuedDownload,
       onChanged: _downloadsChanged,
@@ -161,18 +187,23 @@ final class T3AppController extends ChangeNotifier {
   final T3WebSocketOpener _openWebSocket;
   final T3AttachmentUploader _attachmentUploader;
   final T3UploadAttachmentFn _uploadAttachment;
+  final T3AssetLoader _assetLoader;
   final Future<List<ListeningPort>> Function(SshConnection)
       _discoverListeningPorts;
   final Future<void> Function(DownloadEntry) _openDownload;
+  final T3RemoteFileReceiveFn _receiveRemoteFileInWorker;
+  final void Function(String folder)? _onDownloadFolderChanged;
   final String Function() _newId;
   final DateTime Function() _clock;
   final Timer Function(Duration, void Function()) _timer;
   late final T3SshConnectFn _connectSsh;
+  late final ConnectionNetwork _network;
   final _tokens = <(String, String), T3AccessToken>{};
 
   @override
   void dispose() {
     _disposed = true;
+    _network.dispose();
     portForwards.removeListener(_portForwardsChanged);
     downloadQueue.dispose();
     unawaited(disconnect());
@@ -182,7 +213,9 @@ final class T3AppController extends ChangeNotifier {
 
   final PortForwardManager portForwards = PortForwardManager();
   late final DownloadQueue downloadQueue;
-  Map<String, List<Map<String, Object?>>>? _workspacePreferences;
+  static const defaultDownloadFolder = 'RemoteT3';
+  String _downloadFolder = defaultDownloadFolder;
+  Map<String, Object?>? _workspacePreferences;
   Future<void> _workspaceWrite = Future.value();
   Future<void> _workspaceWrites = Future.value();
   Object? _workspaceSaveError;
@@ -193,8 +226,12 @@ final class T3AppController extends ChangeNotifier {
   _T3Session? _session;
   Future<void> _closing = Future.value();
   Timer? _retry;
+  int _retryAttempt = 0;
+  HostKeyPrompt? _lastPrompt;
+  bool _inBackground = false;
   int _revision = 0;
   bool _disposed = false;
+  DownloadCancellation? _previewCancellation;
 
   String? _resumeEnvironmentId;
   T3ShellState _shellState = T3ShellState();
@@ -204,6 +241,8 @@ final class T3AppController extends ChangeNotifier {
   Object? _activeThreadError;
   Object? _historyLoad;
   int _threadRevision = 0;
+  final _drafts = <String, String>{};
+  T3PromptSuggestion? _promptSuggestion;
 
   List<HostProfile> get profiles => _profiles;
   String? get selectedHostId => _selectedHost?.id;
@@ -225,6 +264,20 @@ final class T3AppController extends ChangeNotifier {
   bool get isLoadingOlderHistory => _historyLoad != null;
   bool get isDispatchingCommand => (_session?.commandsInFlight ?? 0) > 0;
   Object? get workspaceSaveError => _workspaceSaveError;
+  T3PromptSuggestion? get promptSuggestion => _promptSuggestion;
+  String get downloadFolder => _downloadFolder;
+  String get downloadLocation =>
+      _downloadFolder.isEmpty ? 'Downloads' : 'Downloads/$_downloadFolder';
+
+  String draftTextForThread(String threadId) => _drafts[threadId] ?? '';
+
+  void setDraftTextForThread(String threadId, String text) {
+    if (text.isEmpty) {
+      _drafts.remove(threadId);
+    } else {
+      _drafts[threadId] = text;
+    }
+  }
 
   List<T3ProjectShell> get projects => shellState.projects.values
       .where((project) => project.archivedAt == null)
@@ -242,9 +295,11 @@ final class T3AppController extends ChangeNotifier {
       shellState.threads.values.where((thread) => thread.isListed);
 
   List<T3ThreadShell> get recentThreads => _listedThreads
-      .where((thread) =>
-          thread.archivedAt == null &&
-          projectById(thread.projectId)?.archivedAt == null)
+      .where(
+        (thread) =>
+            thread.archivedAt == null &&
+            projectById(thread.projectId)?.archivedAt == null,
+      )
       .toList()
     ..sort(_compareThreads);
 
@@ -263,10 +318,32 @@ final class T3AppController extends ChangeNotifier {
     if (workspace != null && _workspacePreferences == null) {
       portForwards.restore(workspace['portForwards']);
       downloadQueue.restore(workspace['downloads']);
+      final storedFolder = workspace['downloadFolder'];
+      String? restoredFolder;
+      if (storedFolder is String) {
+        try {
+          _downloadFolder = restoredFolder =
+              PublicDownloadStorage.normalizeFolder(storedFolder);
+        } on ArgumentError catch (error) {
+          Diagnostics.record(
+            't3.downloadFolderRestoreFailed',
+            Diagnostics.errorFields(error),
+          );
+        }
+      } else if (storedFolder != null) {
+        Diagnostics.record('t3.downloadFolderRestoreFailed', {
+          'type': storedFolder.runtimeType.toString(),
+        });
+      }
       _workspacePreferences = {
         'portForwards': _portForwardPreferences(),
         'downloads': downloadQueue.toJson(),
+        if (restoredFolder != null) 'downloadFolder': restoredFolder,
       };
+      PublicDownloadStorage.configureFolder(_downloadFolder);
+      _onDownloadFolderChanged?.call(_downloadFolder);
+    } else {
+      PublicDownloadStorage.configureFolder(_downloadFolder);
     }
     _changed();
   }
@@ -283,6 +360,7 @@ final class T3AppController extends ChangeNotifier {
   }
 
   Future<void> deleteProfile(String profileId) async {
+    _drafts.clear();
     if (selectedHostId == profileId) {
       _selectedHost = null;
       await disconnect();
@@ -298,8 +376,9 @@ final class T3AppController extends ChangeNotifier {
     if (write != previousWrite) await write;
   }
 
-  List<Map<String, Object?>> _portForwardPreferences() =>
-      [for (final rule in portForwards.rules) rule.toJson()];
+  List<Map<String, Object?>> _portForwardPreferences() => [
+        for (final rule in portForwards.rules) rule.toJson(),
+      ];
 
   void _portForwardsChanged() =>
       _persistWorkspace('portForwards', _portForwardPreferences());
@@ -307,11 +386,30 @@ final class T3AppController extends ChangeNotifier {
   void _downloadsChanged() =>
       _persistWorkspace('downloads', downloadQueue.toJson());
 
-  void _persistWorkspace(String key, List<Map<String, Object?>> value) {
+  Future<void> setDownloadFolder(String folder) async {
+    final normalized = PublicDownloadStorage.normalizeFolder(folder);
+    if (_workspacePreferences == null && _store is WorkspaceStore) {
+      await initialize();
+    }
+    await PublicDownloadStorage.syncFolder(normalized);
+    _downloadFolder = normalized;
+    _onDownloadFolderChanged?.call(normalized);
+    _persistWorkspace('downloadFolder', normalized);
+    try {
+      await _workspaceWrite;
+    } finally {
+      _changed();
+    }
+  }
+
+  void _persistWorkspace(String key, Object? value) {
     final store = _store;
     final previous = _workspacePreferences;
     if (previous == null || store is! WorkspaceStore) return;
-    if (jsonEncode(value) == jsonEncode(previous[key])) return;
+    if (_workspaceSaveError == null &&
+        jsonEncode(value) == jsonEncode(previous[key])) {
+      return;
+    }
     final preferences = _workspacePreferences = {...previous, key: value};
     final workspaceStore = store as WorkspaceStore;
     final write = _workspaceWrite = _workspaceWrites.then((_) async {
@@ -400,41 +498,274 @@ final class T3AppController extends ChangeNotifier {
         true) {
       throw StateError('Allow storage access in Android settings to download.');
     }
+    return _withStagedRemoteFile(
+      profile,
+      entry.path,
+      cancellation,
+      purpose: 'download',
+      onProgress: onProgress,
+      useFile: (file) async {
+        final size = await file.length();
+        cancellation.check();
+        onProgress(DownloadProgress(size, size, saving: true));
+        return PublicDownloadStorage.save(
+          file.path,
+          entry.name,
+          folder: _downloadFolder,
+        );
+      },
+    );
+  }
+
+  void cancelPreview() => _previewCancellation?.cancel();
+
+  Future<bool> previewVideo(
+    String link, {
+    String? cwd,
+    void Function(DownloadProgress)? onProgress,
+    VoidCallback? onReady,
+  }) async =>
+      _receiveRemoteFile(
+        _previewPath(link, cwd),
+        onProgress: onProgress,
+        purpose: 'video-preview',
+        openFile: (file, name) async {
+          onReady?.call();
+          return await Attachments.channel.invokeMethod<bool>('playVideo', {
+                'path': file.path,
+                'name': name,
+              }) ??
+              false;
+        },
+      );
+
+  Future<bool> previewVisualization(
+    String path, {
+    String? cwd,
+    void Function(DownloadProgress)? onProgress,
+    VoidCallback? onReady,
+  }) async =>
+      _receiveRemoteFile(
+        _previewPath(Uri(path: path).toString(), cwd),
+        onProgress: onProgress,
+        purpose: 'html-preview',
+        maxBytes: 8 * 1024 * 1024,
+        openFile: (file, name) async {
+          onReady?.call();
+          const channel = MethodChannel('android_ssh_codex/previews');
+          return await channel.invokeMethod<bool>('openVisualization', {
+                'path': file.path,
+                'name': name,
+              }) ??
+              false;
+        },
+      );
+
+  Future<bool> previewDocument(
+    String link, {
+    String? cwd,
+    required Future<bool> Function(
+      File file,
+      String name,
+      DocumentPreviewKind kind,
+    ) open,
+    void Function(DownloadProgress)? onProgress,
+  }) async {
+    final path = _previewPath(link, cwd);
+    final kind = DocumentPreviewKind.forPath(path);
+    if (kind == null) throw StateError('Unsupported document preview');
+    return _receiveRemoteFile(
+      path,
+      purpose: 'document-preview',
+      maxBytes: kind.maxBytes,
+      onProgress: onProgress,
+      openFile: (file, name) => open(file, name, kind),
+    );
+  }
+
+  String _previewPath(String link, String? cwd) {
+    final thread = activeThreadState.projection?.thread ??
+        _shellState.threads[activeThreadId] ??
+        _shellState.archivedThreads[activeThreadId];
+    final path = remoteFilePath(
+      link,
+      cwd ??
+          thread?.worktreePath ??
+          _shellState.projects[thread?.projectId]?.workspaceRoot ??
+          '',
+    );
+    if (path == null) {
+      throw ArgumentError('Invalid remote file path.', 'link');
+    }
+    return path;
+  }
+
+  Future<bool> _receiveRemoteFile(
+    String path, {
+    required Future<bool> Function(File file, String name) openFile,
+    required String purpose,
+    int maxBytes = maxDownloadBytes,
+    void Function(DownloadProgress)? onProgress,
+  }) async {
+    if (_previewCancellation != null) {
+      throw StateError('A preview is already active.');
+    }
+    if (!Attachments.supported) throw UnsupportedError('Android preview only');
+    final profile = _requireConnection().host;
+    final cancellation = _previewCancellation = DownloadCancellation();
+    try {
+      return await _withStagedRemoteFile(
+        profile,
+        path,
+        cancellation,
+        purpose: purpose,
+        maxBytes: maxBytes,
+        onProgress: onProgress,
+        useFile: (file) => openFile(file, path.split('/').last),
+      );
+    } catch (error) {
+      Diagnostics.record('t3.previewFailed', {
+        'purpose': purpose,
+        ...Diagnostics.errorFields(error),
+      });
+      rethrow;
+    } finally {
+      _previewCancellation = null;
+    }
+  }
+
+  Future<T> _withStagedRemoteFile<T>(
+    HostProfile profile,
+    String path,
+    DownloadCancellation cancellation, {
+    required String purpose,
+    int maxBytes = maxDownloadBytes,
+    void Function(DownloadProgress)? onProgress,
+    required Future<T> Function(File file) useFile,
+  }) async {
     cancellation.check();
     final cache = await PublicDownloadStorage.channel.invokeMethod<String>(
       'stagingDirectory',
     );
     if (cache == null) throw StateError('No download directory.');
-    final temporary = await Directory(cache).createTemp('t3-download-');
+    final temporary = await Directory(cache).createTemp('codex-download-');
     try {
       final file = File('${temporary.path}/payload.bin');
-      await downloadSftpInWorker(
+      final secret = await _store.readSecret(profile.id);
+      final targetKey = await _store.readHostFingerprint(profile.id);
+      final jumpKey = profile.proxyJump == null
+          ? null
+          : await _store.readHostFingerprint('${profile.id}.jump');
+      cancellation.check();
+      await _receiveRemoteFileInWorker(
         profile: profile,
-        secret: await _store.readSecret(profile.id),
-        targetKey: await _store.readHostFingerprint(profile.id),
-        jumpKey: profile.proxyJump == null
-            ? null
-            : await _store.readHostFingerprint('${profile.id}.jump'),
-        path: entry.path,
+        secret: secret,
+        targetKey: targetKey,
+        jumpKey: jumpKey,
+        path: path,
         destination: file.path,
-        purpose: 'download',
-        maxBytes: maxDownloadBytes,
+        purpose: purpose,
+        maxBytes: maxBytes,
         cancellation: cancellation,
         onProgress: onProgress,
       );
-      final size = await file.length();
       cancellation.check();
-      onProgress(DownloadProgress(size, size, saving: true));
-      return await PublicDownloadStorage.save(file.path, entry.name);
+      // Native previewers may read the staged file until the opener returns.
+      return await useFile(file);
     } finally {
       try {
         await temporary.delete(recursive: true);
       } on FileSystemException catch (error) {
+        Diagnostics.record('t3.downloadCleanupFailed', {
+          'purpose': purpose,
+          ...Diagnostics.errorFields(error),
+        });
+      }
+    }
+  }
+
+  void observeNetwork() => unawaited(_network.start());
+
+  void enterBackground() {
+    Diagnostics.record('t3.connection.background', {'phase': phase.name});
+    _inBackground = true;
+    if (!_keepAlive.isEnabled) {
+      _retry?.cancel();
+      _retry = null;
+    }
+  }
+
+  Future<void> restoreForegroundConnection(
+      {bool throwOnProbeError = true}) async {
+    Diagnostics.record('t3.connection.foreground', {'phase': phase.name});
+    _inBackground = false;
+    if (selectedHost == null ||
+        _lastPrompt == null ||
+        (phase == T3ConnectionPhase.disconnected && _lastError == null)) {
+      return;
+    }
+    if (phase == T3ConnectionPhase.connecting) {
+      _session?.setup.checkDeadline();
+    } else if (phase == T3ConnectionPhase.reconnecting) {
+      await _retryConnection();
+    } else if (phase == T3ConnectionPhase.connected) {
+      try {
+        await _probeConnection();
+      } on T3RpcException catch (error) {
         Diagnostics.record(
-          't3.downloadCleanupFailed',
+          't3.connection.probeFailed',
+          Diagnostics.errorFields(error),
+        );
+        if (throwOnProbeError) rethrow;
+      }
+    }
+  }
+
+  Future<void> _onNetworkChanged(bool available) async {
+    Diagnostics.record('t3.connection.networkChanged', {
+      'available': available,
+      'phase': phase.name,
+    });
+    if (!available || _inBackground) return;
+    if (phase == T3ConnectionPhase.reconnecting) {
+      await _retryConnection();
+    } else if (phase == T3ConnectionPhase.connected) {
+      try {
+        await _probeConnection();
+      } on T3RpcException catch (error) {
+        Diagnostics.record(
+          't3.connection.probeFailed',
           Diagnostics.errorFields(error),
         );
       }
+    }
+  }
+
+  Future<void> _probeConnection() async {
+    final session = _session!;
+    if (session.probing) return;
+    session.probing = true;
+    try {
+      if (_keepAlive.isEnabled) {
+        try {
+          await _keepAlive.setEnabled(true, verifyNative: true);
+        } catch (error) {
+          Diagnostics.record(
+            't3.keepAliveVerifyFailed',
+            Diagnostics.errorFields(error),
+          );
+        }
+      }
+      if (_session != session || _inBackground) return;
+      await session.rpc.serverProbe().timeout(const Duration(seconds: 5));
+    } on T3RpcException {
+      rethrow;
+    } catch (error) {
+      if (_session == session) {
+        await _fail(session, T3ConnectionStage.websocket, error);
+      }
+    } finally {
+      session.probing = false;
     }
   }
 
@@ -461,6 +792,13 @@ final class T3AppController extends ChangeNotifier {
     if (_disposed) throw StateError('T3 controller is disposed.');
     final revision = ++_revision;
     _retry?.cancel();
+    _retry = null;
+    _retryAttempt = 0;
+    if (selectedHostId != profile.id) {
+      _drafts.clear();
+      cancelPreview();
+    }
+    _lastPrompt = prompt;
     _selectedHost = profile;
     _phase = T3ConnectionPhase.connecting;
     _lastError = null;
@@ -479,11 +817,12 @@ final class T3AppController extends ChangeNotifier {
     bool allowAutoStart = false,
     int retry = 0,
   }) async {
-    final session =
-        _session = _T3Session(revision, retry, profile, prompt, _clock);
+    final session = _session = _T3Session(revision, retry, profile, _clock);
 
     Future<T> step<T>(
-        T3ConnectionStage stage, Future<T> Function() operation) async {
+      T3ConnectionStage stage,
+      Future<T> Function() operation,
+    ) async {
       _checkSession(session);
       session.stage = stage;
       _changed();
@@ -498,13 +837,19 @@ final class T3AppController extends ChangeNotifier {
           await _keepAlive.setEnabled(true);
         } catch (error) {
           Diagnostics.record(
-              't3.keepAliveEnableFailed', Diagnostics.errorFields(error));
+            't3.keepAliveEnableFailed',
+            Diagnostics.errorFields(error),
+          );
         }
         _checkSession(session);
         final secret = await readSecret(profile.id);
         _checkSession(session);
-        final ssh = await _connectSsh(profile, secret,
-            prompt: prompt, setup: session.setup);
+        final ssh = await _connectSsh(
+          profile,
+          secret,
+          prompt: prompt,
+          setup: session.setup,
+        );
         if (_session != session) {
           await boundedConnectionCleanup('t3.lateSsh', ssh.close);
           throw StateError('T3 SSH setup was cancelled.');
@@ -512,47 +857,62 @@ final class T3AppController extends ChangeNotifier {
         return session.ssh = ssh;
       });
 
-      Future<SshCommandResult> run(String command,
-          {Map<String, String>? environment}) async {
+      Future<SshCommandResult> run(
+        String command, {
+        Map<String, String>? environment,
+      }) async {
         _checkSession(session);
-        final result =
-            await ssh.client.runWithResult(command, environment: environment);
+        final result = await ssh.client.runWithResult(
+          command,
+          environment: environment,
+        );
         return SshCommandResult(
-            stdout: result.stdout,
-            stderr: result.stderr,
-            exitCode: result.exitCode,
-            exitSignal: result.exitSignal?.signalName);
+          stdout: result.stdout,
+          stderr: result.stderr,
+          exitCode: result.exitCode,
+          exitSignal: result.exitSignal?.signalName,
+        );
       }
 
       Future<PortForwardChannel> forward(String host, int port) async =>
           SshPortForwardChannel(await ssh.client.forwardLocal(host, port));
 
-      final server = await step(T3ConnectionStage.discovery,
-          () => _discover(run, allowAutoStart: allowAutoStart));
+      final server = await step(
+        T3ConnectionStage.discovery,
+        () => _discover(run, allowAutoStart: allowAutoStart),
+      );
       session.server = server;
       final tunnel = await step(T3ConnectionStage.tunnel, () async {
         final tunnel = await _openTunnel(
-            openForward: forward, remotePort: server.remotePort);
+          openForward: forward,
+          remotePort: server.remotePort,
+        );
         if (_session != session) {
           await boundedConnectionCleanup('t3.lateTunnel', tunnel.close);
           throw StateError('T3 tunnel setup was cancelled.');
         }
         return session.tunnel = tunnel;
       });
-      final descriptor = await step(T3ConnectionStage.descriptor,
-          () => _http.descriptor(tunnel.httpBaseUrl));
+      final descriptor = await step(
+        T3ConnectionStage.descriptor,
+        () => _http.descriptor(tunnel.httpBaseUrl),
+      );
       _checkSession(session);
       session.environment = descriptor;
       if (_resumeEnvironmentId != descriptor.environmentId) {
         _resetProjections();
         _resumeEnvironmentId = descriptor.environmentId;
       }
-      final ticket = await step(T3ConnectionStage.auth,
-          () => _authenticate(session, run, tunnel.httpBaseUrl));
+      final ticket = await step(
+        T3ConnectionStage.auth,
+        () => _authenticate(session, run, tunnel.httpBaseUrl),
+      );
 
       await step(T3ConnectionStage.websocket, () async {
-        final uri = _httpClient.buildRpcWebSocketUri(tunnel.wsBaseUrl,
-            wsTicket: ticket.ticket);
+        final uri = _httpClient.buildRpcWebSocketUri(
+          tunnel.wsBaseUrl,
+          wsTicket: ticket.ticket,
+        );
         final channel = _openWebSocket(uri);
         session.closeRpc = () async {
           await channel.sink.close();
@@ -560,15 +920,18 @@ final class T3AppController extends ChangeNotifier {
         final client = session.client = T3EffectRpcClient(channel);
         session.closeRpc = client.close;
         session.rpc = T3RpcService(client);
-        unawaited(client.closed.then((error) {
-          if (isConnected) _streamFailed(session, error);
-        }));
+        unawaited(
+          client.closed.then((error) {
+            if (isConnected) _streamFailed(session, error);
+          }),
+        );
         await channel.ready;
       });
       session.config = await step(
-          T3ConnectionStage.config,
-          () async =>
-              T3ServerConfig.fromJson(await session.rpc.serverGetConfig()));
+        T3ConnectionStage.config,
+        () async =>
+            T3ServerConfig.fromJson(await session.rpc.serverGetConfig()),
+      );
       await step(T3ConnectionStage.shell, () async {
         _subscribeShell(session);
         _subscribeThread(session);
@@ -620,16 +983,20 @@ final class T3AppController extends ChangeNotifier {
   ) async {
     final key = (session.host.id, session.environment!.environmentId);
     Future<T3AccessToken> pair() async {
-      final credential = await _discovery.createPairingCredential(run,
-          executable: session.server!.executable);
+      final credential = await _discovery.createPairingCredential(
+        run,
+        executable: session.server!.executable,
+      );
       _checkSession(session);
       return _http.exchange(baseUrl, credential: credential);
     }
 
     Future<T3WebSocketTicket> issue(T3AccessToken token) async {
       _checkSession(session);
-      final ticket =
-          await _http.ticket(baseUrl, accessToken: token.accessToken);
+      final ticket = await _http.ticket(
+        baseUrl,
+        accessToken: token.accessToken,
+      );
       _checkSession(session);
       session.token = _tokens[key] = token;
       return ticket;
@@ -638,7 +1005,8 @@ final class T3AppController extends ChangeNotifier {
     final cached = _tokens[key];
     final token = cached != null &&
             _clock().isBefore(
-                cached.issuedAt.add(Duration(seconds: cached.expiresInSeconds)))
+              cached.issuedAt.add(Duration(seconds: cached.expiresInSeconds)),
+            )
         ? cached
         : await pair();
     try {
@@ -654,6 +1022,11 @@ final class T3AppController extends ChangeNotifier {
   Future<void> disconnect() async {
     ++_revision;
     _retry?.cancel();
+    _retry = null;
+    _retryAttempt = 0;
+    _lastPrompt = null;
+    _drafts.clear();
+    cancelPreview();
     _phase = T3ConnectionPhase.disconnected;
     _lastError = null;
     _resetProjections();
@@ -667,6 +1040,11 @@ final class T3AppController extends ChangeNotifier {
     if (session == null) return _closing;
     _session = null;
     _historyLoad = null;
+    _promptSuggestion = null;
+    _finishShellRefresh(
+      session,
+      error: StateError('T3 session closed during shell refresh.'),
+    );
     session.setup.cancel(StateError('T3 session closed.'));
     session.setup.dispose();
     return _closing = Future.wait([
@@ -675,6 +1053,11 @@ final class T3AppController extends ChangeNotifier {
         boundedConnectionCleanup('t3.shell', session.shell!.cancel),
       if (session.thread != null)
         boundedConnectionCleanup('t3.thread', session.thread!.cancel),
+      if (session.promptSuggestion != null)
+        boundedConnectionCleanup(
+          't3.promptSuggestion',
+          session.promptSuggestion!.cancel,
+        ),
       if (session.closeRpc case final close?)
         boundedConnectionCleanup('t3.rpc', close),
       if (session.tunnel != null)
@@ -682,7 +1065,9 @@ final class T3AppController extends ChangeNotifier {
       if (session.ssh != null)
         boundedConnectionCleanup('t3.ssh', session.ssh!.close),
       boundedConnectionCleanup(
-          't3.keepAlive', () => _keepAlive.setEnabled(false)),
+        't3.keepAlive',
+        () => _keepAlive.setEnabled(false),
+      ),
     ]);
   }
 
@@ -696,7 +1081,8 @@ final class T3AppController extends ChangeNotifier {
     if (_session != session) return;
     final nextAttempt = isConnected ? 0 : session.retry;
     final reconnect = isConnected
-        ? _lostSocket(session, error)
+        ? _lostSocket(session, error) ||
+            (stage == T3ConnectionStage.websocket && error is TimeoutException)
         : nextAttempt > 0 &&
             nextAttempt < _backoff.length &&
             !_isFatalReconnectError(error);
@@ -704,16 +1090,40 @@ final class T3AppController extends ChangeNotifier {
     _phase = reconnect
         ? T3ConnectionPhase.reconnecting
         : T3ConnectionPhase.disconnected;
+    _retryAttempt = reconnect ? nextAttempt + 1 : 0;
+    _finishShellRefresh(session, error: error);
     final closing = _closeSession();
     _changed();
     await closing;
-    if (!reconnect || session.revision != _revision) return;
+    if (!reconnect ||
+        session.revision != _revision ||
+        _retryAttempt != nextAttempt + 1 ||
+        (_inBackground && !_keepAlive.isEnabled)) {
+      return;
+    }
     _retry = _timer(Duration(seconds: _backoff[nextAttempt]), () {
-      if (session.revision != _revision) return;
-      _retry = null;
-      unawaited(_open(selectedHost!, session.prompt, session.revision,
-          retry: nextAttempt + 1));
+      unawaited(_retryConnection());
     });
+  }
+
+  Future<void> _retryConnection() async {
+    final host = selectedHost;
+    final prompt = _lastPrompt;
+    final attempt = _retryAttempt;
+    if (host == null ||
+        prompt == null ||
+        phase != T3ConnectionPhase.reconnecting ||
+        attempt == 0) {
+      return;
+    }
+    final revision = _revision;
+    _retry?.cancel();
+    _retry = null;
+    _retryAttempt = 0;
+    await _closing;
+    if (revision == _revision) {
+      await _open(host, prompt, revision, retry: attempt);
+    }
   }
 
   void _streamFailed(_T3Session session, Object error) {
@@ -731,6 +1141,7 @@ final class T3AppController extends ChangeNotifier {
     if (!isConnected ||
         session == null ||
         !_isShellStale ||
+        session.shellRefresh != null ||
         session.shell != null ||
         session.client!.isClosed) {
       return;
@@ -738,6 +1149,41 @@ final class T3AppController extends ChangeNotifier {
     session.shellRetriedAfter = null;
     _subscribeShell(session);
     _changed();
+  }
+
+  Future<void> refreshShell() async {
+    final session = _requireConnection();
+    if (session.shellRefresh case final pending?) return pending.future;
+    final refresh = session.shellRefresh = Completer<void>();
+    unawaited(_restartShell(session));
+    return refresh.future;
+  }
+
+  Future<void> _restartShell(_T3Session session) async {
+    final previous = session.shell;
+    session.shell = null;
+    session.shellRetriedAfter = null;
+    _isShellStale = true;
+    try {
+      await previous?.cancel();
+      _checkSession(session);
+      _subscribeShell(session);
+      _changed();
+    } catch (error) {
+      _finishShellRefresh(session, error: error);
+      if (_session == session) _changed();
+    }
+  }
+
+  void _finishShellRefresh(_T3Session session, {Object? error}) {
+    final refresh = session.shellRefresh;
+    if (refresh == null) return;
+    session.shellRefresh = null;
+    if (error == null) {
+      refresh.complete();
+    } else {
+      refresh.completeError(error);
+    }
   }
 
   void _subscribeShell(_T3Session session) {
@@ -751,10 +1197,13 @@ final class T3AppController extends ChangeNotifier {
         if (item['kind'] == 'snapshot' &&
             item['resolvedRepositoryIdentityRoots'] == null) {
           _isShellStale = false;
+          _finishShellRefresh(session);
         }
       },
       onFailure: (error) {
-        if (!_isShellBufferOverflow(error)) {
+        _finishShellRefresh(session, error: error);
+        final overflow = _isShellBufferOverflow(error);
+        if (!overflow && !(isConnected && error is T3RpcException)) {
           _streamFailed(session, error);
           return;
         }
@@ -764,8 +1213,12 @@ final class T3AppController extends ChangeNotifier {
         final subscription = session.shell!;
         session.shell = null;
         unawaited(boundedConnectionCleanup('t3.shell', subscription.cancel));
+        if (!overflow) {
+          Diagnostics.record('t3.shellFailed', Diagnostics.errorFields(error));
+        }
         final cursor = _shellState.snapshotSequence;
-        if (!_isShellStale &&
+        if (overflow &&
+            !_isShellStale &&
             cursor >= 0 &&
             session.shellRetriedAfter != cursor) {
           session.shellRetriedAfter = cursor;
@@ -818,6 +1271,18 @@ final class T3AppController extends ChangeNotifier {
     await cancellation;
     if (_session == session && revision == _threadRevision) {
       _subscribeThread(session);
+      final thread = _shellState.threads[threadId] ??
+          _shellState.archivedThreads[threadId];
+      if (threadId != null && thread?.unread == true) {
+        unawaited(
+          markThreadVisited(threadId).catchError((Object error) {
+            Diagnostics.record(
+              't3.visitThreadFailed',
+              Diagnostics.errorFields(error),
+            );
+          }),
+        );
+      }
     }
   }
 
@@ -827,15 +1292,23 @@ final class T3AppController extends ChangeNotifier {
     _changed();
   }
 
-  Future<void>? _resetActiveThread(String? threadId) {
+  Future<void> _resetActiveThread(String? threadId) async {
     _activeThreadId = threadId;
     _activeThreadState = const T3ThreadStreamState();
     _activeThreadError = null;
     _historyLoad = null;
+    _promptSuggestion = null;
     final session = _session;
-    final cancellation = session?.thread?.cancel();
-    session?.thread = null;
-    return cancellation;
+    if (session == null) return;
+    final thread = session.thread;
+    final suggestion = session.promptSuggestion;
+    session.thread = null;
+    session.promptSuggestion = null;
+    await Future.wait([
+      if (thread != null) boundedConnectionCleanup('t3.thread', thread.cancel),
+      if (suggestion != null)
+        boundedConnectionCleanup('t3.promptSuggestion', suggestion.cancel),
+    ]);
   }
 
   void _subscribeThread(_T3Session session) {
@@ -845,8 +1318,10 @@ final class T3AppController extends ChangeNotifier {
         _activeThreadError == null ? _activeThreadState.sequence : -1;
     session.thread = _listen(
       session,
-      session.rpc
-          .subscribeThread(id, afterSequence: sequence < 0 ? null : sequence),
+      session.rpc.subscribeThread(
+        id,
+        afterSequence: sequence < 0 ? null : sequence,
+      ),
       (item) {
         final state = T3ThreadReducer.apply(_activeThreadState, item);
         _activeThreadState = state;
@@ -871,6 +1346,61 @@ final class T3AppController extends ChangeNotifier {
         _changed();
       },
     );
+    _subscribePromptSuggestion(session, id);
+  }
+
+  void _subscribePromptSuggestion(_T3Session session, String threadId) {
+    final revision = _threadRevision;
+    bool isCurrent() => _session == session && _threadRevision == revision;
+
+    session.promptSuggestion = session.rpc
+        .subscribePromptSuggestion(threadId)
+        .map(
+          (value) => value == null ? null : T3PromptSuggestion.fromJson(value),
+        )
+        .listen(
+      (suggestion) {
+        if (!isCurrent()) return;
+        final previous = _promptSuggestion;
+        if (previous?.runId == suggestion?.runId &&
+            previous?.text == suggestion?.text) {
+          return;
+        }
+        _promptSuggestion = suggestion;
+        _changed();
+      },
+      onError: (Object error) {
+        if (!isCurrent()) return;
+        if (error is T3RpcTransportException) {
+          _streamFailed(session, error);
+          return;
+        }
+        Diagnostics.record(
+          't3.promptSuggestionFailed',
+          Diagnostics.errorFields(error),
+        );
+        final subscription = session.promptSuggestion;
+        session.promptSuggestion = null;
+        if (subscription != null) {
+          unawaited(
+            boundedConnectionCleanup(
+              't3.promptSuggestion',
+              subscription.cancel,
+            ),
+          );
+        }
+        clearPromptSuggestion();
+      },
+      onDone: () {
+        if (isCurrent()) session.promptSuggestion = null;
+      },
+    );
+  }
+
+  void clearPromptSuggestion() {
+    if (_promptSuggestion == null) return;
+    _promptSuggestion = null;
+    _changed();
   }
 
   Future<void> loadOlderHistory() async {
@@ -884,10 +1414,12 @@ final class T3AppController extends ChangeNotifier {
     _changed();
     try {
       _checkSession(session);
-      final page = await _http.history(session.tunnel!.httpBaseUrl,
-          accessToken: session.token!.accessToken,
-          threadId: threadId,
-          cursor: cursor);
+      final page = await _http.history(
+        session.tunnel!.httpBaseUrl,
+        accessToken: session.token!.accessToken,
+        threadId: threadId,
+        cursor: cursor,
+      );
       if (_historyLoad != load) return;
       _activeThreadState = T3ThreadReducer.prependHistoryPage(
         _activeThreadState,
@@ -913,18 +1445,20 @@ final class T3AppController extends ChangeNotifier {
   }) async {
     final session = _requireConnection();
     final threadId = _newId();
-    await _dispatch((id) => T3Commands.createThread(
-          commandId: id,
-          threadId: threadId,
-          projectId: projectId,
-          title: title,
-          modelSelection: modelSelection,
-          runtimeMode: runtimeMode,
-          interactionMode: interactionMode,
-          branch: branch,
-          worktreePath: worktreePath,
-          createdAt: _clock(),
-        ));
+    await _dispatch(
+      (id) => T3Commands.createThread(
+        commandId: id,
+        threadId: threadId,
+        projectId: projectId,
+        title: title,
+        modelSelection: modelSelection,
+        runtimeMode: runtimeMode,
+        interactionMode: interactionMode,
+        branch: branch,
+        worktreePath: worktreePath,
+        createdAt: _clock(),
+      ),
+    );
     if (_session == session) await selectThread(threadId);
     return threadId;
   }
@@ -934,20 +1468,37 @@ final class T3AppController extends ChangeNotifier {
     required String text,
     required T3ModelSelection modelSelection,
     List<T3UploadedAttachment> attachments = const [],
-  }) =>
-      _dispatch(
-        (id) => T3Commands.dispatchMessage(
-          commandId: id,
-          threadId: threadId,
-          messageId: _newId(),
-          text: text,
-          modelSelection: modelSelection,
-          attachments: [
-            for (final attachment in attachments)
-              attachment.toChatAttachmentJson(),
-          ],
-        ),
-      );
+    T3SendMode sendMode = T3SendMode.auto,
+    String? sourcePlanThreadId,
+    String? sourcePlanId,
+  }) async {
+    String? targetRunId;
+    if (sendMode == T3SendMode.steer) {
+      final run =
+          activeThreadId == threadId ? activeThreadState.activeRun : null;
+      if (run == null || run.status == T3RunStatus.queued) {
+        throw StateError('No active run to steer.');
+      }
+      targetRunId = run.id;
+    }
+    await _dispatch(
+      (id) => T3Commands.dispatchMessage(
+        commandId: id,
+        threadId: threadId,
+        messageId: _newId(),
+        text: text,
+        modelSelection: modelSelection,
+        sendMode: sendMode,
+        targetRunId: targetRunId,
+        sourcePlanThreadId: sourcePlanThreadId,
+        sourcePlanId: sourcePlanId,
+        attachments: [
+          for (final attachment in attachments)
+            attachment.toChatAttachmentJson(),
+        ],
+      ),
+    );
+  }
 
   Future<void> promoteQueuedRunToSteer({
     required String threadId,
@@ -1029,14 +1580,47 @@ final class T3AppController extends ChangeNotifier {
             _command(_requireConnection(), (rpc) => rpc.attachmentsDelete(id)),
       );
 
+  Future<Uint8List> loadAttachmentImageBytes({
+    required String attachmentId,
+    String? fileName,
+    String? mimeType,
+  }) async {
+    final session = _requireConnection();
+    final bytes = await _assetLoader.loadAttachmentImage(
+      httpBaseUrl: session.tunnel!.httpBaseUrl,
+      accessToken: session.token!.accessToken,
+      attachmentId: attachmentId,
+      fileName: fileName,
+      mimeType: mimeType,
+      createAssetUrl: (payload) =>
+          _commandResult(session, (rpc) => rpc.assetsCreateUrl(payload)),
+    );
+    _checkSession(session);
+    return bytes;
+  }
+
+  Stream<T3CommandOutputFrame> subscribeCommandOutput({
+    required String threadId,
+    required String itemId,
+  }) =>
+      _requireConnection()
+          .rpc
+          .subscribeCommandOutput(threadId: threadId, itemId: itemId)
+          .map(T3CommandOutputFrame.fromJson);
+
   Future<void> interruptActiveRun(String threadId) async {
     _requireConnection();
     final run = activeThreadState.activeRun;
     if (run == null || activeThreadId != threadId) {
       throw StateError('Thread has no active run.');
     }
-    await _dispatch((id) => T3Commands.interruptRun(
-        commandId: id, threadId: threadId, runId: run.id));
+    await _dispatch(
+      (id) => T3Commands.interruptRun(
+        commandId: id,
+        threadId: threadId,
+        runId: run.id,
+      ),
+    );
   }
 
   Future<void> forceStopThread(String threadId) async =>
@@ -1048,59 +1632,146 @@ final class T3AppController extends ChangeNotifier {
     required T3ApprovalDecision decision,
     String? feedback,
   }) =>
-      _dispatch((id) => T3Commands.respondToRuntimeRequest(
-            commandId: id,
-            threadId: threadId,
-            requestId: requestId,
-            decision: decision,
-            feedback: feedback,
-          ));
+      _dispatch(
+        (id) => T3Commands.respondToRuntimeRequest(
+          commandId: id,
+          threadId: threadId,
+          requestId: requestId,
+          decision: decision,
+          feedback: feedback,
+        ),
+      );
 
   Future<void> respondToUserInput({
     required String threadId,
     required String requestId,
     required Map<String, List<String>> answers,
   }) =>
-      _dispatch((id) => T3Commands.respondToRuntimeRequest(
-            commandId: id,
-            threadId: threadId,
-            requestId: requestId,
-            answers: answers,
-          ));
+      _dispatch(
+        (id) => T3Commands.respondToRuntimeRequest(
+          commandId: id,
+          threadId: threadId,
+          requestId: requestId,
+          answers: answers,
+        ),
+      );
 
-  Future<void> dismissUserInput(
-          {required String threadId, required String requestId}) =>
-      _dispatch((id) => T3Commands.dismissUserInput(
-            commandId: id,
-            threadId: threadId,
-            requestId: requestId,
-          ));
+  Future<void> dismissUserInput({
+    required String threadId,
+    required String requestId,
+  }) =>
+      _dispatch(
+        (id) => T3Commands.dismissUserInput(
+          commandId: id,
+          threadId: threadId,
+          requestId: requestId,
+        ),
+      );
+
+  Future<void> answerSecretRequestSingle({
+    required String threadId,
+    required String turnItemId,
+    required String secret,
+  }) async {
+    final payload = T3Commands.answerSecretRequestSingle(
+      threadId: threadId,
+      turnItemId: turnItemId,
+      secret: secret,
+    );
+    await _command(
+      _requireConnection(),
+      (rpc) => rpc.secretsAnswerRequest(payload),
+    );
+  }
+
+  Future<void> answerSecretRequestFields({
+    required String threadId,
+    required String turnItemId,
+    required Map<String, String> values,
+  }) async {
+    final payload = T3Commands.answerSecretRequestFields(
+      threadId: threadId,
+      turnItemId: turnItemId,
+      values: values,
+    );
+    await _command(
+      _requireConnection(),
+      (rpc) => rpc.secretsAnswerRequest(payload),
+    );
+  }
+
+  Future<void> declineSecretRequest({
+    required String threadId,
+    required String turnItemId,
+  }) async {
+    final payload = T3Commands.declineSecretRequest(
+      threadId: threadId,
+      turnItemId: turnItemId,
+    );
+    await _command(
+      _requireConnection(),
+      (rpc) => rpc.secretsAnswerRequest(payload),
+    );
+  }
+
+  Future<void> answerFeedbackRequest({
+    required String threadId,
+    required String turnItemId,
+    required bool send,
+    bool? includeConversation,
+  }) async {
+    final payload = T3Commands.answerFeedbackRequest(
+      threadId: threadId,
+      turnItemId: turnItemId,
+      send: send,
+      includeConversation: includeConversation,
+    );
+    await _command(
+      _requireConnection(),
+      (rpc) => rpc.agentFeedbackAnswerRequest(payload),
+    );
+  }
 
   Future<void> updateModelSelection(
-          String threadId, T3ModelSelection modelSelection) =>
-      _dispatch((id) => T3Commands.setModelSelection(
-            commandId: id,
-            threadId: threadId,
-            modelSelection: modelSelection,
-          ));
+    String threadId,
+    T3ModelSelection modelSelection,
+  ) =>
+      _dispatch(
+        (id) => T3Commands.setModelSelection(
+          commandId: id,
+          threadId: threadId,
+          modelSelection: modelSelection,
+        ),
+      );
 
   Future<void> updateRuntimeMode(String threadId, T3RuntimeMode runtimeMode) =>
-      _dispatch((id) => T3Commands.setRuntimeMode(
-            commandId: id,
-            threadId: threadId,
-            runtimeMode: runtimeMode,
-          ));
+      _dispatch(
+        (id) => T3Commands.setRuntimeMode(
+          commandId: id,
+          threadId: threadId,
+          runtimeMode: runtimeMode,
+        ),
+      );
 
   Future<void> updateInteractionMode(
-          String threadId, T3InteractionMode interactionMode) =>
-      _dispatch((id) => T3Commands.setInteractionMode(
-            commandId: id,
-            threadId: threadId,
-            interactionMode: interactionMode,
-          ));
+    String threadId,
+    T3InteractionMode interactionMode,
+  ) =>
+      _dispatch(
+        (id) => T3Commands.setInteractionMode(
+          commandId: id,
+          threadId: threadId,
+          interactionMode: interactionMode,
+        ),
+      );
 
-  Future<void> renameThread(String threadId, String title) => _dispatch((id) =>
-      T3Commands.renameThread(commandId: id, threadId: threadId, title: title));
+  Future<void> renameThread(String threadId, String title) => _dispatch(
+        (id) => T3Commands.renameThread(
+          commandId: id,
+          threadId: threadId,
+          title: title,
+        ),
+      );
 
   Future<void> setThreadArchived(String threadId, {required bool archived}) {
     final build =
@@ -1111,6 +1782,173 @@ final class T3AppController extends ChangeNotifier {
   Future<void> setThreadPinned(String threadId, {required bool pinned}) {
     final build = pinned ? T3Commands.pinThread : T3Commands.unpinThread;
     return _dispatch((id) => build(commandId: id, threadId: threadId));
+  }
+
+  Future<void> deleteThread(String threadId) async {
+    final session = _requireConnection();
+    await _dispatch(
+      (id) => T3Commands.deleteThread(commandId: id, threadId: threadId),
+    );
+    if (_session == session) {
+      _drafts.remove(threadId);
+      if (_activeThreadId == threadId) clearActiveThread();
+    }
+  }
+
+  Future<void> setThreadSettled(String threadId, {required bool settled}) =>
+      _dispatch(
+        (id) => settled
+            ? T3Commands.settleThread(commandId: id, threadId: threadId)
+            : T3Commands.unsettleThread(commandId: id, threadId: threadId),
+      );
+
+  Future<void> markThreadVisited(String threadId, {bool opened = true}) =>
+      _dispatch(
+        (id) => T3Commands.visitThread(
+          commandId: id,
+          threadId: threadId,
+          visitedAt: _clock(),
+          opened: opened,
+        ),
+      );
+
+  Future<void> markThreadUnread(String threadId) => _dispatch(
+        (id) => T3Commands.markThreadUnread(commandId: id, threadId: threadId),
+      );
+
+  Future<String> forkThread(String sourceThreadId, {String? title}) async {
+    final session = _requireConnection();
+    final targetThreadId = _newId();
+    await _dispatch(
+      (id) => T3Commands.forkThread(
+        commandId: id,
+        sourceThreadId: sourceThreadId,
+        targetThreadId: targetThreadId,
+        title: title,
+        createdAt: _clock(),
+      ),
+    );
+    if (_session == session) await selectThread(targetThreadId);
+    return targetThreadId;
+  }
+
+  Future<void> rollbackCheckpoint({
+    required String threadId,
+    required String scopeId,
+    required String checkpointId,
+    bool restoreFiles = true,
+  }) =>
+      _dispatch(
+        (id) => T3Commands.rollbackCheckpoint(
+          commandId: id,
+          threadId: threadId,
+          scopeId: scopeId,
+          checkpointId: checkpointId,
+          restoreFiles: restoreFiles,
+        ),
+      );
+
+  Future<({List<T3ProjectShell> projects, List<T3ThreadShell> threads})>
+      loadArchivedThreads() async {
+    final result = await _commandResult(
+      _requireConnection(),
+      (rpc) => rpc.getArchivedShellSnapshot(),
+    );
+    final wire = T3Wire(result, 'ArchivedShellSnapshot');
+    return (
+      projects: wire.objects(
+        'projects',
+        (project) => T3ProjectShell.fromJson(project.json),
+      ),
+      threads: wire
+          .objects('threads', (thread) => T3ThreadShell.fromJson(thread.json))
+          .where((thread) => thread.isListed)
+          .toList(),
+    );
+  }
+
+  Future<T3ThreadDiff> loadThreadDiff(
+    String threadId, {
+    bool ignoreWhitespace = false,
+  }) async {
+    final projection =
+        activeThreadId == threadId ? activeThreadState.projection : null;
+    final result = await _commandResult(
+      _requireConnection(),
+      (rpc) => rpc.getFullThreadDiff(
+        threadId: threadId,
+        toTurnCount: projection?.latestReadyCheckpointTurnCount ?? 0,
+        ignoreWhitespace: ignoreWhitespace,
+      ),
+    );
+    return T3ThreadDiff.fromJson(result);
+  }
+
+  Future<String> createNewProject(String name) async {
+    final normalized = name.trim();
+    if (normalized.isEmpty) {
+      throw ArgumentError('Project name must be non-empty.', 'name');
+    }
+    final result = await _commandResult(
+      _requireConnection(),
+      (rpc) => rpc.projectsCreateNew(name: normalized),
+    );
+    return T3Wire(result, 'ProjectCreateNewResult').id('projectId');
+  }
+
+  Future<String> createProject({
+    required String title,
+    required String workspaceRoot,
+    bool createWorkspaceRootIfMissing = false,
+  }) async {
+    final session = _requireConnection();
+    final projectId = _newId();
+    final payload = T3Commands.createProject(
+      commandId: _newId(),
+      projectId: projectId,
+      title: title,
+      workspaceRoot: workspaceRoot,
+      createWorkspaceRootIfMissing: createWorkspaceRootIfMissing,
+    );
+    await _command(session, (rpc) => rpc.projectsMutate(payload));
+    return projectId;
+  }
+
+  Future<void> updateProject(
+    String projectId, {
+    String? title,
+    bool? pinned,
+    bool? archived,
+  }) async {
+    final payload = T3Commands.updateProject(
+      commandId: _newId(),
+      projectId: projectId,
+      title: title,
+      pinned: pinned,
+      archived: archived,
+    );
+    await _command(_requireConnection(), (rpc) => rpc.projectsMutate(payload));
+  }
+
+  Future<void> deleteProject(String projectId, {bool force = false}) async {
+    final shell = _shellState;
+    final payload = T3Commands.deleteProject(
+      commandId: _newId(),
+      projectId: projectId,
+      force: force,
+      expectedThreadIds: force
+          ? {
+              for (final thread in [
+                ...shell.threads.values,
+                ...shell.archivedThreads.values,
+              ])
+                if (thread.projectId == projectId) thread.id,
+            }.toList()
+          : null,
+      snapshotSequence:
+          shell.snapshotSequence >= 0 ? shell.snapshotSequence : null,
+    );
+    await _command(_requireConnection(), (rpc) => rpc.projectsMutate(payload));
   }
 
   Future<Uri> buildAuthenticatedWebUiUri({String? threadId}) async {
@@ -1143,8 +1981,7 @@ final class T3AppController extends ChangeNotifier {
       _checkSession(session);
       return await send(session.rpc);
     } catch (error) {
-      if (error is T3RpcTransportException ||
-          session.client?.isClosed == true) {
+      if (error is T3RpcTransportException) {
         await _fail(session, T3ConnectionStage.websocket, error);
       }
       rethrow;
@@ -1164,6 +2001,7 @@ final class T3AppController extends ChangeNotifier {
   }
 
   void _resetProjections() {
+    _assetLoader.clearCache();
     _resumeEnvironmentId = null;
     _shellState = T3ShellState();
     _isShellStale = false;
@@ -1178,13 +2016,11 @@ final class T3AppController extends ChangeNotifier {
 }
 
 final class _T3Session {
-  _T3Session(this.revision, this.retry, this.host, this.prompt,
-      DateTime Function() clock)
+  _T3Session(this.revision, this.retry, this.host, DateTime Function() clock)
       : setup = ConnectionSetup(revision, now: clock);
   final int revision;
   final int retry;
   final HostProfile host;
-  final HostKeyPrompt prompt;
   final ConnectionSetup setup;
   T3ConnectionStage stage = T3ConnectionStage.ssh;
   int commandsInFlight = 0;
@@ -1197,9 +2033,12 @@ final class _T3Session {
   T3EffectRpcClient? client;
   late final T3RpcService rpc;
   T3ServerConfig? config;
+  bool probing = false;
   StreamSubscription<Map<String, Object?>>? shell;
+  Completer<void>? shellRefresh;
   int? shellRetriedAfter;
   StreamSubscription<Map<String, Object?>>? thread;
+  StreamSubscription<T3PromptSuggestion?>? promptSuggestion;
 }
 
 // The server wraps live shell buffer overflow in the shell RPC's failure type.
@@ -1247,14 +2086,18 @@ int _compareThreads(T3ThreadShell a, T3ThreadShell b) {
   return pinned != 0 ? pinned : b.updatedAt.compareTo(a.updatedAt);
 }
 
-Future<T3Tunnel> _defaultTunnel(
-    {required PortForwardOpener openForward, required int remotePort}) async {
+Future<T3Tunnel> _defaultTunnel({
+  required PortForwardOpener openForward,
+  required int remotePort,
+}) async {
   final tunnel = await T3TunnelSession.open(
-      openForward: openForward, remotePort: remotePort);
+    openForward: openForward,
+    remotePort: remotePort,
+  );
   return (
     httpBaseUrl: tunnel.httpBaseUrl,
     wsBaseUrl: tunnel.wsBaseUrl,
-    close: tunnel.close
+    close: tunnel.close,
   );
 }
 

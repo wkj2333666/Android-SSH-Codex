@@ -28,15 +28,16 @@ class AttachmentDownloads(private val activity: Activity) {
         try {
             val file = if (video) VideoPreviewActivity.previewFile(activity, path) else {
                 val cached = File(path).canonicalFile
-                require(cached.name == "payload.bin" && cached.parentFile?.name?.startsWith("codex-download-") == true &&
+                require(cached.name == "payload.bin" && PublicDownloads.isStagingDirName(cached.parentFile?.name) &&
                     cached.parentFile?.parentFile == activity.cacheDir.canonicalFile && cached.isFile &&
                     cached.length() <= 1024L * 1024L * 1024L)
                 cached
             }
             if (Build.VERSION.SDK_INT >= 29 && file.name == "payload.bin") {
-                PublicDownloads.publish(activity, file.absolutePath, name) { saved ->
+                val location = PublicDownloads.currentLocation(activity)
+                PublicDownloads.publish(activity, file.absolutePath, name, null) { saved ->
                     if (saved.isSuccess) result.success(true)
-                    else result.error("SAVE_FAILED", "Cannot save to Downloads/RemoteCodex", null)
+                    else result.error("SAVE_FAILED", "Cannot save to $location", null)
                 }
                 return
             }

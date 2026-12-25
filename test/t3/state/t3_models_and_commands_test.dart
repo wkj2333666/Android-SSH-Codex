@@ -33,6 +33,35 @@ Map<String, Object?> turnItem(String type,
       'updatedAt': timestamp,
     };
 
+const _secretRequest = {
+  'label': 'Credential',
+  'reason': 'Connect an account',
+  'secretStatus': 'pending',
+};
+const _linkRequest = {'reason': 'Link an environment', 'linkStatus': 'pending'};
+const _feedbackPreview = {
+  'kind': 'bug',
+  'subject': 'Send failed',
+  'expected': 'Message arrives',
+  'actual': 'Connection closed',
+  'workaround': '',
+};
+const _feedbackRequest = {
+  'preview': _feedbackPreview,
+  'feedbackStatus': 'pending',
+};
+const _handoffRequest = {'handoffStatus': 'pending'};
+const _fork = {
+  'source': {'type': 'run'},
+  'targetThreadId': 'thread-2',
+};
+const _threadCreated = {
+  'targetThreadId': 'thread-2',
+  'targetRunId': null,
+  'targetProviderInstanceId': 'codex',
+  'targetModel': 'gpt-6.2-sol',
+};
+
 void main() {
   test('ServerConfig decodes Codex and Antigravity from the tagged wire layout',
       () {
@@ -296,39 +325,404 @@ void main() {
     );
   });
 
-  test('unsupported turn items use the public fallback subtype', () {
-    String? fallbackType(T3TurnItem item) => switch (item) {
-          T3UnknownTurnItem(:final rawType) => rawType,
-          T3UserMessageItem() ||
-          T3AssistantMessageItem() ||
-          T3ReasoningItem() ||
-          T3ProposedPlanItem() ||
-          T3TodoListItem() ||
-          T3CommandExecutionItem() ||
-          T3FileChangeItem() ||
-          T3FileSearchItem() ||
-          T3WebSearchItem() ||
-          T3ApprovalRequestItem() ||
-          T3UserInputRequestItem() ||
-          T3SubagentItem() ||
-          T3DynamicToolItem() ||
-          T3WorkNoteItem() ||
-          T3ErrorItem() ||
-          T3SystemNoticeItem() ||
-          T3RunInterruptItem() =>
-            null,
+  test('public turn item subtypes can be matched exhaustively', () {
+    Type subtype(T3TurnItem item) => switch (item) {
+          T3UserMessageItem() => T3UserMessageItem,
+          T3AssistantMessageItem() => T3AssistantMessageItem,
+          T3ReasoningItem() => T3ReasoningItem,
+          T3ProposedPlanItem() => T3ProposedPlanItem,
+          T3TodoListItem() => T3TodoListItem,
+          T3CommandExecutionItem() => T3CommandExecutionItem,
+          T3FileChangeItem() => T3FileChangeItem,
+          T3FileSearchItem() => T3FileSearchItem,
+          T3WebSearchItem() => T3WebSearchItem,
+          T3ApprovalRequestItem() => T3ApprovalRequestItem,
+          T3UserInputRequestItem() => T3UserInputRequestItem,
+          T3SecretRequestItem() => T3SecretRequestItem,
+          T3LinkRequestItem() => T3LinkRequestItem,
+          T3FeedbackRequestItem() => T3FeedbackRequestItem,
+          T3HandoffRequestItem() => T3HandoffRequestItem,
+          T3ForkItem() => T3ForkItem,
+          T3ThreadCreatedItem() => T3ThreadCreatedItem,
+          T3SubagentItem() => T3SubagentItem,
+          T3DynamicToolItem() => T3DynamicToolItem,
+          T3WorkNoteItem() => T3WorkNoteItem,
+          T3ErrorItem() => T3ErrorItem,
+          T3SystemNoticeItem() => T3SystemNoticeItem,
+          T3RunInterruptItem() => T3RunInterruptItem,
+          T3UnknownTurnItem() => T3UnknownTurnItem,
         };
 
-    for (final type in [
-      'fork',
-      'thread_created',
-      'secret_request',
-      'link_request',
-      'feedback_request',
+    const cases = <(String, Type, Map<String, Object?>)>[
+      (
+        'user_message',
+        T3UserMessageItem,
+        {
+          'messageId': 'message-1',
+          'text': 'Hi',
+          'inputIntent': 'turn_start',
+          'attachments': [],
+        },
+      ),
+      (
+        'assistant_message',
+        T3AssistantMessageItem,
+        {'messageId': 'message-2', 'text': 'Hello', 'streaming': false},
+      ),
+      ('reasoning', T3ReasoningItem, {'text': '', 'streaming': false}),
+      (
+        'proposed_plan',
+        T3ProposedPlanItem,
+        {'planId': 'plan-1', 'markdown': '', 'streaming': false},
+      ),
+      ('todo_list', T3TodoListItem, {'planId': 'plan-1', 'steps': []}),
+      ('command_execution', T3CommandExecutionItem, {'input': ''}),
+      ('file_change', T3FileChangeItem, {'fileName': 'notes.txt'}),
+      ('file_search', T3FileSearchItem, {}),
+      ('web_search', T3WebSearchItem, {}),
+      (
+        'approval_request',
+        T3ApprovalRequestItem,
+        {'requestId': 'approval-1', 'requestKind': 'command'},
+      ),
+      (
+        'user_input_request',
+        T3UserInputRequestItem,
+        {'requestId': 'question-1', 'questions': []},
+      ),
+      ('secret_request', T3SecretRequestItem, _secretRequest),
+      ('link_request', T3LinkRequestItem, _linkRequest),
+      ('feedback_request', T3FeedbackRequestItem, _feedbackRequest),
+      ('handoff_request', T3HandoffRequestItem, _handoffRequest),
+      ('fork', T3ForkItem, _fork),
+      ('thread_created', T3ThreadCreatedItem, _threadCreated),
+      (
+        'subagent',
+        T3SubagentItem,
+        {
+          'subagentId': 'subagent-1',
+          'origin': 'app_owned',
+          'driver': 'codex',
+          'providerInstanceId': 'codex',
+          'childThreadId': null,
+          'prompt': '',
+          'result': null,
+        },
+      ),
+      ('dynamic_tool', T3DynamicToolItem, {}),
+      ('checkpoint', T3WorkNoteItem, {}),
+      (
+        'error',
+        T3ErrorItem,
+        {
+          'failure': {
+            'class': 'unknown',
+            'message': '',
+            'code': null,
+            'retryable': null,
+          },
+        },
+      ),
+      ('system_notice', T3SystemNoticeItem, {'message': ''}),
+      ('run_interrupt_result', T3RunInterruptItem, {'message': ''}),
+      ('future_item', T3UnknownTurnItem, {}),
+    ];
+    for (final (type, expected, fields) in cases) {
+      final item = T3TurnItem.fromJson({...turnItem(type), ...fields});
+      expect(subtype(item), expected, reason: type);
+      if (item case T3UnknownTurnItem(:final rawType)) {
+        expect(rawType, 'future_item');
+      }
+    }
+  });
+
+  test('secret requests support file delivery and immutable named fields', () {
+    final raw = {...turnItem('secret_request'), ..._secretRequest};
+    final item = T3TurnItem.fromJson({
+      ...raw,
+      'url': 'https://example.test/secret',
+      'placeholder': 'Paste a value',
+      'delivery': 'file',
+      'fields': [
+        {'name': 'token', 'label': 'Token'},
+        {
+          'name': 'account',
+          'label': 'Account',
+          'placeholder': 'Account name',
+          'secret': false,
+          'optional': true,
+        },
+      ],
+      'secretStatus': 'saved',
+    }) as T3SecretRequestItem;
+    expect(item.label, 'Credential');
+    expect(item.reason, 'Connect an account');
+    expect(item.url, 'https://example.test/secret');
+    expect(item.placeholder, 'Paste a value');
+    expect(item.delivery, 'file');
+    expect(item.secretStatus, 'saved');
+    final [token, account] = item.fields;
+    expect(
+      (
+        token.name,
+        token.label,
+        token.placeholder,
+        token.secret,
+        token.optional,
+      ),
+      ('token', 'Token', null, true, false),
+    );
+    expect(
+      (
+        account.name,
+        account.label,
+        account.placeholder,
+        account.secret,
+        account.optional,
+      ),
+      ('account', 'Account', 'Account name', false, true),
+    );
+    expect(() => item.fields.clear(), throwsUnsupportedError);
+
+    for (final request in [
+      raw,
+      {...raw, 'fields': null, 'delivery': null},
     ]) {
-      final item = T3TurnItem.fromJson({...turnItem(type), 'title': type});
-      expect(fallbackType(item), type);
-      expect(item.title, type);
+      final single = T3TurnItem.fromJson(request) as T3SecretRequestItem;
+      expect(single.fields, isEmpty);
+      expect(single.delivery, isNull);
+      expect(() => single.fields.add(token), throwsUnsupportedError);
+    }
+  });
+
+  test('decodes link, handoff, and feedback request details', () {
+    final link = T3TurnItem.fromJson({
+      ...turnItem('link_request'),
+      ..._linkRequest,
+      'url': 'https://example.test/link',
+      'environmentId': 'dev',
+      'label': 'Dev',
+      'hint': 'Choose a machine',
+      'requestedAccess': 'read',
+      'linkStatus': 'linked',
+      'linkedEnvironmentId': 'dev-1',
+      'linkedLabel': 'Dev 1',
+      'failure': null,
+    }) as T3LinkRequestItem;
+    expect(link.reason, 'Link an environment');
+    expect(link.url, 'https://example.test/link');
+    expect(link.environmentId, 'dev');
+    expect(link.label, 'Dev');
+    expect(link.hint, 'Choose a machine');
+    expect(link.requestedAccess, 'read');
+    expect(link.linkStatus, 'linked');
+    expect(link.linkedEnvironmentId, 'dev-1');
+    expect(link.linkedLabel, 'Dev 1');
+    expect(link.failure, isNull);
+
+    final handoff = T3TurnItem.fromJson({
+      ...turnItem('handoff_request'),
+      ..._handoffRequest,
+      'environmentId': 'dev',
+      'label': 'Dev',
+      'projectId': 'project-1',
+      'continuationPrompt': 'Run the tests',
+      'handoffStatus': 'accepted',
+      'acceptedEnvironmentId': 'dev-1',
+      'acceptedLabel': 'Dev 1',
+      'failure': null,
+    }) as T3HandoffRequestItem;
+    expect(handoff.environmentId, 'dev');
+    expect(handoff.label, 'Dev');
+    expect(handoff.projectId, 'project-1');
+    expect(handoff.continuationPrompt, 'Run the tests');
+    expect(handoff.handoffStatus, 'accepted');
+    expect(handoff.acceptedEnvironmentId, 'dev-1');
+    expect(handoff.acceptedLabel, 'Dev 1');
+    expect(handoff.failure, isNull);
+
+    final preview = {
+      ..._feedbackPreview,
+      'extra': ['frozen'],
+    };
+    final raw = {
+      ...turnItem('feedback_request'),
+      ..._feedbackRequest,
+      'preview': preview,
+    };
+    final feedback = T3TurnItem.fromJson({
+      ...raw,
+      'feedbackStatus': 'sent',
+      'conversationTrace': {},
+    }) as T3FeedbackRequestItem;
+    expect(feedback.feedbackStatus, 'sent');
+    expect(feedback.preview, preview);
+    expect(feedback.hasConversationTrace, isTrue);
+    expect(() => feedback.preview.clear(), throwsUnsupportedError);
+    expect(
+      () => (feedback.preview['extra'] as List).clear(),
+      throwsUnsupportedError,
+    );
+    preview['subject'] = 'Changed';
+    expect(feedback.preview['subject'], _feedbackPreview['subject']);
+    for (final request in [
+      raw,
+      {...raw, 'conversationTrace': null},
+    ]) {
+      expect(
+        (T3TurnItem.fromJson(request) as T3FeedbackRequestItem)
+            .hasConversationTrace,
+        isFalse,
+      );
+    }
+  });
+
+  test('decodes fork source types and created thread targets', () {
+    for (final source in ['run', 'node', 'provider_thread']) {
+      final fork = T3TurnItem.fromJson({
+        ...turnItem('fork'),
+        ..._fork,
+        'source': {'type': source},
+      }) as T3ForkItem;
+      expect(fork.sourceType, source);
+      expect(fork.targetThreadId, 'thread-2');
+    }
+
+    for (final runId in [null, 'run-2']) {
+      final created = T3TurnItem.fromJson({
+        ...turnItem('thread_created'),
+        ..._threadCreated,
+        'targetRunId': runId,
+      }) as T3ThreadCreatedItem;
+      expect(created.targetThreadId, 'thread-2');
+      expect(created.targetRunId, runId);
+      expect(created.targetProviderInstanceId, 'codex');
+      expect(created.targetModel, 'gpt-6.2-sol');
+    }
+  });
+
+  test('rejects invalid request and thread turn-item fields', () {
+    const cases = <(String, Map<String, Object?>, Map<String, Object?>)>[
+      (
+        'secret_request',
+        _secretRequest,
+        {
+          'label': ' ',
+          'reason': null,
+          'url': 1,
+          'placeholder': false,
+          'delivery': 'text',
+          'fields': {},
+          'secretStatus': 'linked',
+        },
+      ),
+      (
+        'link_request',
+        _linkRequest,
+        {
+          'url': 1,
+          'reason': false,
+          'environmentId': 1,
+          'label': [],
+          'hint': {},
+          'requestedAccess': true,
+          'linkStatus': 'saved',
+          'linkedEnvironmentId': false,
+          'linkedLabel': 1,
+          'failure': {},
+        },
+      ),
+      (
+        'feedback_request',
+        _feedbackRequest,
+        {'preview': [], 'feedbackStatus': 'linked'},
+      ),
+      (
+        'handoff_request',
+        _handoffRequest,
+        {
+          'environmentId': 1,
+          'label': false,
+          'projectId': [],
+          'continuationPrompt': {},
+          'handoffStatus': 'sent',
+          'acceptedEnvironmentId': 1,
+          'acceptedLabel': false,
+          'failure': {},
+        },
+      ),
+      (
+        'fork',
+        _fork,
+        {
+          'source': {'type': 'latest_stable'},
+          'targetThreadId': '',
+        },
+      ),
+      (
+        'thread_created',
+        _threadCreated,
+        {
+          'targetThreadId': '',
+          'targetRunId': 42,
+          'targetProviderInstanceId': ' ',
+          'targetModel': null,
+        },
+      ),
+    ];
+    for (final (type, valid, invalid) in cases) {
+      final raw = {...turnItem(type), ...valid};
+      for (final MapEntry(:key, :value) in invalid.entries) {
+        expect(
+          () => T3TurnItem.fromJson({...raw, key: value}),
+          throwsA(isA<T3SchemaException>()),
+          reason: '$type.$key',
+        );
+      }
+    }
+
+    final secret = {...turnItem('secret_request'), ..._secretRequest};
+    const field = {'name': 'token', 'label': 'Token'};
+    const invalidField = {
+      'name': ' ',
+      'label': null,
+      'placeholder': 123,
+      'secret': 'true',
+      'optional': 0,
+    };
+    for (final MapEntry(:key, :value) in invalidField.entries) {
+      expect(
+        () => T3TurnItem.fromJson({
+          ...secret,
+          'fields': [
+            {...field, key: value},
+          ],
+        }),
+        throwsA(
+          isA<T3SchemaException>().having(
+            (error) => error.path,
+            'path',
+            'TurnItem.fields[0].$key',
+          ),
+        ),
+      );
+    }
+
+    final feedback = {...turnItem('feedback_request'), ..._feedbackRequest};
+    for (final key in _feedbackPreview.keys) {
+      expect(
+        () => T3TurnItem.fromJson({
+          ...feedback,
+          'preview': {..._feedbackPreview, key: key == 'kind' ? 'invalid' : 42},
+        }),
+        throwsA(
+          isA<T3SchemaException>().having(
+            (error) => error.path,
+            'path',
+            'TurnItem.preview.$key',
+          ),
+        ),
+      );
     }
   });
 
@@ -485,4 +879,490 @@ void main() {
       throwsArgumentError,
     );
   });
+
+  test('decodes ranged diffs with immutable repository details', () {
+    const repository = {
+      'name': 'workspace',
+      'repositoryPath': '/workspace',
+      'relativePath': '',
+      'diff': '+hello',
+    };
+    const raw = {
+      'threadId': 'thread-1',
+      'fromTurnCount': 1,
+      'toTurnCount': 3,
+      'diff': '+hello',
+    };
+    final diff = T3ThreadDiff.fromJson({
+      ...raw,
+      'repositories': [repository],
+    });
+    expect(
+      (diff.threadId, diff.fromTurnCount, diff.toTurnCount, diff.diff),
+      ('thread-1', 1, 3, '+hello'),
+    );
+    final repo = diff.repositories.single;
+    expect(
+      (repo.name, repo.repositoryPath, repo.relativePath, repo.diff),
+      ('workspace', '/workspace', '', '+hello'),
+    );
+    expect(() => diff.repositories.clear(), throwsUnsupportedError);
+    expect(T3ThreadDiff.fromJson(raw).repositories, isEmpty);
+    expect(
+      T3ThreadDiff.fromJson({...raw, 'repositories': null}).repositories,
+      isEmpty,
+    );
+    expect(T3ThreadDiff.fromJson({...raw, 'toTurnCount': 1}).toTurnCount, 1);
+
+    final schemaError = throwsA(isA<T3SchemaException>());
+    for (final invalid in [
+      {'threadId': ' '},
+      {'fromTurnCount': -1},
+      {'toTurnCount': -1},
+      {'toTurnCount': 0},
+      {'toTurnCount': 3.0},
+      {'diff': null},
+      {'repositories': {}},
+      {
+        'repositories': [42],
+      },
+    ]) {
+      expect(() => T3ThreadDiff.fromJson({...raw, ...invalid}), schemaError);
+    }
+    for (final invalid in [
+      {'name': ''},
+      {'repositoryPath': ''},
+      {'relativePath': null},
+      {'diff': 42},
+    ]) {
+      expect(
+        () => T3ThreadDiff.fromJson({
+          ...raw,
+          'repositories': [
+            {...repository, ...invalid},
+          ],
+        }),
+        schemaError,
+      );
+    }
+  });
+
+  test('decodes command output frames and prompt suggestions strictly', () {
+    const output = {
+      'kind': 'append',
+      'text': 'part',
+      'truncated': true,
+      'running': false,
+    };
+    final frame = T3CommandOutputFrame.fromJson(output);
+    expect(
+      (frame.kind, frame.text, frame.truncated, frame.running),
+      ('append', 'part', true, false),
+    );
+    expect(
+      T3CommandOutputFrame.fromJson({...output, 'kind': 'replace'}).kind,
+      'replace',
+    );
+    final schemaError = throwsA(isA<T3SchemaException>());
+    for (final invalid in [
+      {'kind': 'clear'},
+      {'text': 1},
+      {'truncated': null},
+      {'running': 'false'},
+    ]) {
+      expect(
+        () => T3CommandOutputFrame.fromJson({...output, ...invalid}),
+        schemaError,
+      );
+    }
+
+    const prompt = {'runId': 'run-1', 'text': 'Continue reviewing'};
+    final suggestion = T3PromptSuggestion.fromJson(prompt);
+    expect(
+      (suggestion.runId, suggestion.text),
+      ('run-1', 'Continue reviewing'),
+    );
+    expect(
+      () => T3PromptSuggestion.fromJson({...prompt, 'runId': ''}),
+      schemaError,
+    );
+    expect(
+      () => T3PromptSuggestion.fromJson({...prompt, 'text': null}),
+      schemaError,
+    );
+  });
+
+  test('dispatch supports explicit steering, queuing, and a source plan', () {
+    final selection = T3ModelSelection.fromJson(modelSelection);
+    Map<String, Object?> dispatch(
+      T3SendMode mode, {
+      String? runId,
+      String? planThreadId,
+      String? planId,
+    }) =>
+        T3Commands.dispatchMessage(
+          commandId: 'send',
+          threadId: 'thread-1',
+          messageId: 'message-1',
+          text: 'Implement the plan',
+          modelSelection: selection,
+          sendMode: mode,
+          targetRunId: runId,
+          sourcePlanThreadId: planThreadId,
+          sourcePlanId: planId,
+        );
+
+    final steer = dispatch(T3SendMode.steer, runId: 'run-1');
+    final queue = dispatch(
+      T3SendMode.queue,
+      planThreadId: 'thread-2',
+      planId: 'plan-1',
+    );
+    final auto = dispatch(T3SendMode.auto);
+    expect(steer, {
+      ...auto,
+      'dispatchMode': {'type': 'steer_active', 'targetRunId': 'run-1'},
+      'deliveryIntent': 'steer',
+    });
+    expect(queue, {
+      ...auto,
+      'dispatchMode': {'type': 'queue_after_active'},
+      'explicitQueue': true,
+      'sourcePlanRef': {'threadId': 'thread-2', 'planId': 'plan-1'},
+    });
+    for (final invalid in [null, '', ' ']) {
+      expect(
+        () => dispatch(T3SendMode.steer, runId: invalid),
+        throwsArgumentError,
+      );
+      expect(
+        () =>
+            dispatch(T3SendMode.auto, planThreadId: invalid, planId: 'plan-1'),
+        throwsArgumentError,
+      );
+      expect(
+        () => dispatch(
+          T3SendMode.auto,
+          planThreadId: 'thread-2',
+          planId: invalid,
+        ),
+        throwsArgumentError,
+      );
+    }
+  });
+
+  test(
+    'thread lifecycle commands encode optional fields and UTC timestamps',
+    () {
+      const commandId = 'command-1';
+      const threadId = 'thread-1';
+      final time = DateTime.parse('2026-12-02T15:45:00+08:00').toLocal();
+      Map<String, Object?> envelope(String type) => {
+            'type': type,
+            'commandId': commandId,
+            'threadId': threadId,
+          };
+
+      expect(
+        T3Commands.deleteThread(commandId: commandId, threadId: threadId),
+        envelope('thread.delete'),
+      );
+      expect(
+        T3Commands.deleteThread(
+          commandId: commandId,
+          threadId: threadId,
+          onlyIfUnused: false,
+        ),
+        {...envelope('thread.delete'), 'onlyIfUnused': false},
+      );
+      expect(
+        T3Commands.settleThread(commandId: commandId, threadId: threadId),
+        envelope('thread.settle'),
+      );
+      expect(
+        T3Commands.settleThread(
+          commandId: commandId,
+          threadId: threadId,
+          expectedLatestRunId: 'run-1',
+        ),
+        {...envelope('thread.settle'), 'expectedLatestRunId': 'run-1'},
+      );
+      expect(
+        T3Commands.unsettleThread(commandId: commandId, threadId: threadId),
+        {...envelope('thread.unsettle'), 'reason': 'user'},
+      );
+      expect(
+        T3Commands.visitThread(
+          commandId: commandId,
+          threadId: threadId,
+          visitedAt: time,
+        ),
+        {...envelope('thread.visit'), 'visitedAt': timestamp},
+      );
+      expect(
+        T3Commands.visitThread(
+          commandId: commandId,
+          threadId: threadId,
+          visitedAt: time,
+          opened: false,
+        ),
+        {...envelope('thread.visit'), 'visitedAt': timestamp, 'opened': false},
+      );
+      expect(
+        T3Commands.markThreadUnread(commandId: commandId, threadId: threadId),
+        envelope('thread.mark-unread'),
+      );
+
+      const fork = {
+        'type': 'thread.fork',
+        'commandId': commandId,
+        'createdBy': 'user',
+        'creationSource': 'mobile',
+        'sourceThreadId': threadId,
+        'targetThreadId': 'thread-2',
+        'sourcePoint': {'type': 'latest_stable'},
+      };
+      expect(
+        T3Commands.forkThread(
+          commandId: commandId,
+          sourceThreadId: threadId,
+          targetThreadId: 'thread-2',
+        ),
+        fork,
+      );
+      expect(
+        T3Commands.forkThread(
+          commandId: commandId,
+          sourceThreadId: threadId,
+          targetThreadId: 'thread-2',
+          title: 'Fork',
+          createdAt: time,
+        ),
+        {...fork, 'title': 'Fork', 'createdAt': timestamp},
+      );
+      expect(
+        () => T3Commands.forkThread(
+          commandId: commandId,
+          sourceThreadId: threadId,
+          targetThreadId: 'thread-2',
+          title: ' ',
+        ),
+        throwsArgumentError,
+      );
+
+      final rollback = {
+        ...envelope('checkpoint.rollback'),
+        'scopeId': 'scope-1',
+        'checkpointId': 'checkpoint-1',
+      };
+      expect(
+        T3Commands.rollbackCheckpoint(
+          commandId: commandId,
+          threadId: threadId,
+          scopeId: 'scope-1',
+          checkpointId: 'checkpoint-1',
+        ),
+        rollback,
+      );
+      expect(
+        T3Commands.rollbackCheckpoint(
+          commandId: commandId,
+          threadId: threadId,
+          scopeId: 'scope-1',
+          checkpointId: 'checkpoint-1',
+          restoreFiles: false,
+        ),
+        {...rollback, 'restoreFiles': false},
+      );
+      expect(
+        () => T3Commands.rollbackCheckpoint(
+          commandId: commandId,
+          threadId: threadId,
+          scopeId: '',
+          checkpointId: 'checkpoint-1',
+        ),
+        throwsArgumentError,
+      );
+    },
+  );
+
+  test(
+    'project mutations preserve explicit false and reject empty updates',
+    () {
+      const commandId = 'command-1';
+      const projectId = 'project-1';
+      const target = {'commandId': commandId, 'projectId': projectId};
+      expect(
+        T3Commands.createProject(
+          commandId: commandId,
+          projectId: projectId,
+          title: 'Project',
+          workspaceRoot: '/workspace',
+          createWorkspaceRootIfMissing: false,
+        ),
+        {
+          ...target,
+          'type': 'project.create',
+          'title': 'Project',
+          'workspaceRoot': '/workspace',
+          'createWorkspaceRootIfMissing': false,
+        },
+      );
+      expect(
+        T3Commands.updateProject(
+          commandId: commandId,
+          projectId: projectId,
+          title: 'Renamed',
+          pinned: false,
+          archived: true,
+        ),
+        {
+          ...target,
+          'type': 'project.update',
+          'title': 'Renamed',
+          'pinned': false,
+          'archived': true,
+        },
+      );
+      expect(
+        T3Commands.updateProject(
+          commandId: commandId,
+          projectId: projectId,
+          archived: false,
+        ),
+        {...target, 'type': 'project.update', 'archived': false},
+      );
+      expect(
+        T3Commands.deleteProject(commandId: commandId, projectId: projectId),
+        {...target, 'type': 'project.delete'},
+      );
+      expect(
+        T3Commands.deleteProject(
+          commandId: commandId,
+          projectId: projectId,
+          force: true,
+          expectedThreadIds: [],
+          snapshotSequence: 0,
+        ),
+        {
+          ...target,
+          'type': 'project.delete',
+          'force': true,
+          'expectedThreadIds': [],
+          'snapshotSequence': 0,
+        },
+      );
+      expect(
+        () => T3Commands.updateProject(
+          commandId: commandId,
+          projectId: projectId,
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => T3Commands.updateProject(
+          commandId: commandId,
+          projectId: projectId,
+          title: ' ',
+          pinned: true,
+        ),
+        throwsArgumentError,
+      );
+    },
+  );
+
+  test(
+    'request answers validate secrets and preserve exact submitted values',
+    () {
+      const threadId = 'thread-1';
+      const turnItemId = 'item-1';
+      const target = {'threadId': threadId, 'turnItemId': turnItemId};
+      expect(
+        T3Commands.answerSecretRequestSingle(
+          threadId: threadId,
+          turnItemId: turnItemId,
+          secret: ' example value ',
+        ),
+        {
+          ...target,
+          'answer': {'type': 'save', 'secret': ' example value '},
+        },
+      );
+      expect(
+        T3Commands.answerSecretRequestFields(
+          threadId: threadId,
+          turnItemId: turnItemId,
+          values: {'user': 'example', 'token': ' demo '},
+        ),
+        {
+          ...target,
+          'answer': {
+            'type': 'save',
+            'values': {'user': 'example', 'token': ' demo '},
+          },
+        },
+      );
+      expect(
+        T3Commands.declineSecretRequest(
+          threadId: threadId,
+          turnItemId: turnItemId,
+        ),
+        {
+          ...target,
+          'answer': {'type': 'decline'},
+        },
+      );
+      for (final secret in ['', '  ']) {
+        expect(
+          () => T3Commands.answerSecretRequestSingle(
+            threadId: threadId,
+            turnItemId: turnItemId,
+            secret: secret,
+          ),
+          throwsArgumentError,
+        );
+      }
+      for (final values in <Map<String, String>>[
+        {},
+        {' ': 'demo'},
+        {'token': ' '},
+      ]) {
+        expect(
+          () => T3Commands.answerSecretRequestFields(
+            threadId: threadId,
+            turnItemId: turnItemId,
+            values: values,
+          ),
+          throwsArgumentError,
+        );
+      }
+
+      expect(
+        T3Commands.answerFeedbackRequest(
+          threadId: threadId,
+          turnItemId: turnItemId,
+          send: true,
+        ),
+        {...target, 'answer': 'send'},
+      );
+      expect(
+        T3Commands.answerFeedbackRequest(
+          threadId: threadId,
+          turnItemId: turnItemId,
+          send: true,
+          includeConversation: false,
+        ),
+        {...target, 'answer': 'send', 'includeConversation': false},
+      );
+      expect(
+        T3Commands.answerFeedbackRequest(
+          threadId: threadId,
+          turnItemId: turnItemId,
+          send: false,
+          includeConversation: true,
+        ),
+        {...target, 'answer': 'decline'},
+      );
+    },
+  );
 }

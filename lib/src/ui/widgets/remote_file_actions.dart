@@ -218,7 +218,7 @@ Future<void> showRemoteFileDownload(BuildContext context, String path) async {
       title: const Text('Download remote file?'),
       content: SingleChildScrollView(
           child: SelectableText(
-              '$path\n\nSaves to ${PublicDownloadStorage.location} in the background. Maximum 1 GiB.')),
+              '$path\n\nSaves to ${PublicDownloadStorage.currentLocation} in the background. Maximum 1 GiB.')),
       actions: [
         TextButton(
             onPressed: () => Navigator.pop(context, false),

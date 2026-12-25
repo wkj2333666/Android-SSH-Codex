@@ -239,11 +239,60 @@ String downloadErrorMessage(Object error) {
 
 abstract final class PublicDownloadStorage {
   static const channel = MethodChannel('android_ssh_codex/downloads');
-  static const location = 'Downloads/RemoteCodex';
+  static const defaultCodexFolder = 'RemoteCodex';
+  static const defaultT3Folder = 'RemoteT3';
 
-  static Future<SavedDownload> save(String path, String name) async {
-    final result = await channel.invokeMapMethod<String, String>(
-        'publish', {'path': path, 'name': name});
+  // DownloadsView uses the Codex location in a const widget.
+  static const location = 'Downloads/$defaultCodexFolder';
+  static String _folder = defaultCodexFolder;
+  static final _invalidFolderChar = RegExp(r'[/:*?"<>|\\\x00-\x1f\x7f-\x9f]');
+
+  static String get folder => _folder;
+  static String get currentLocation => locationFor(_folder);
+
+  static String locationFor(String folder) =>
+      folder.isEmpty ? 'Downloads' : 'Downloads/$folder';
+
+  static String normalizeFolder(String raw) {
+    final folder = raw.trim();
+    if (folder.isEmpty) return '';
+    if (folder.length > 80 ||
+        folder.split('/').any(
+              (segment) =>
+                  segment.isEmpty ||
+                  segment == '.' ||
+                  segment == '..' ||
+                  _invalidFolderChar.hasMatch(segment),
+            )) {
+      throw ArgumentError('Invalid download folder');
+    }
+    return folder;
+  }
+
+  static void configureFolder(String folder) {
+    _folder = normalizeFolder(folder);
+  }
+
+  static Future<void> syncFolder(String folder) async {
+    final normalized = normalizeFolder(folder);
+    try {
+      await channel.invokeMethod<void>('setFolder', {'folder': normalized});
+    } on MissingPluginException {
+      if (Platform.isAndroid) rethrow;
+    }
+    configureFolder(normalized);
+  }
+
+  static Future<SavedDownload> save(
+    String path,
+    String name, {
+    String? folder,
+  }) async {
+    final result = await channel.invokeMapMethod<String, String>('publish', {
+      'path': path,
+      'name': name,
+      ...?_folderArguments(folder),
+    });
     if (result == null || result['name'] == null) {
       throw StateError('Android did not return a saved file');
     }
@@ -253,5 +302,13 @@ abstract final class PublicDownloadStorage {
   static Future<void> open(String uri) =>
       channel.invokeMethod<void>('openFile', {'uri': uri});
 
-  static Future<void> showFolder() => channel.invokeMethod<void>('openFolder');
+  static Future<void> showFolder({String? folder}) async {
+    await channel.invokeMethod<void>('openFolder', _folderArguments(folder));
+  }
+
+  static Map<String, String>? _folderArguments(String? explicit) {
+    if (explicit != null) return {'folder': normalizeFolder(explicit)};
+    if (_folder == defaultCodexFolder) return null;
+    return {'folder': _folder};
+  }
 }

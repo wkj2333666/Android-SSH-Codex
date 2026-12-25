@@ -38,6 +38,12 @@ sealed class T3TurnItem {
       'web_search' => T3WebSearchItem._(wire),
       'approval_request' => T3ApprovalRequestItem._(wire),
       'user_input_request' => T3UserInputRequestItem._(wire),
+      'secret_request' => T3SecretRequestItem._(wire),
+      'link_request' => T3LinkRequestItem._(wire),
+      'feedback_request' => T3FeedbackRequestItem._(wire),
+      'handoff_request' => T3HandoffRequestItem._(wire),
+      'fork' => T3ForkItem._(wire),
+      'thread_created' => T3ThreadCreatedItem._(wire),
       'subagent' => T3SubagentItem._(wire),
       'dynamic_tool' => T3DynamicToolItem._(wire),
       'checkpoint' ||
@@ -268,6 +274,181 @@ final class T3UserInputRequestItem extends T3TurnItem {
   final String requestId;
   final List<Map<String, Object?>> questions;
   final String? responseMode;
+}
+
+final class T3SecretRequestField {
+  T3SecretRequestField._(T3Wire wire)
+      : name = wire.id('name'),
+        label = wire.id('label'),
+        placeholder = wire.nullable<String>('placeholder', optional: true),
+        secret = wire.optional<bool>('secret') ?? true,
+        optional = wire.optional<bool>('optional') ?? false;
+
+  final String name;
+  final String label;
+  final String? placeholder;
+  final bool secret;
+  final bool optional;
+}
+
+final class T3SecretRequestItem extends T3TurnItem {
+  T3SecretRequestItem._(super.wire)
+      : label = wire.id('label'),
+        reason = wire.required<String>('reason'),
+        url = wire.nullable<String>('url', optional: true),
+        placeholder = wire.nullable<String>('placeholder', optional: true),
+        delivery = wire.json['delivery'] == null
+            ? null
+            : wire.literal('delivery', const ['file']),
+        fields = wire.json['fields'] == null
+            ? const []
+            : wire.objects('fields', T3SecretRequestField._),
+        secretStatus = wire.literal('secretStatus', const [
+          'pending',
+          'saved',
+          'declined',
+          'cancelled',
+        ]),
+        super._();
+
+  final String label;
+  final String reason;
+  final String? url;
+  final String? placeholder;
+  final String? delivery;
+  final List<T3SecretRequestField> fields;
+  final String secretStatus;
+}
+
+final class T3LinkRequestItem extends T3TurnItem {
+  T3LinkRequestItem._(super.wire)
+      : url = wire.nullable<String>('url', optional: true),
+        reason = wire.required<String>('reason'),
+        environmentId = wire.nullable<String>('environmentId', optional: true),
+        label = wire.nullable<String>('label', optional: true),
+        hint = wire.nullable<String>('hint', optional: true),
+        requestedAccess = wire.nullable<String>(
+          'requestedAccess',
+          optional: true,
+        ),
+        linkStatus = wire.literal('linkStatus', const [
+          'pending',
+          'linked',
+          'declined',
+          'cancelled',
+          'failed',
+        ]),
+        linkedEnvironmentId = wire.nullable<String>(
+          'linkedEnvironmentId',
+          optional: true,
+        ),
+        linkedLabel = wire.nullable<String>('linkedLabel', optional: true),
+        failure = wire.nullable<String>('failure', optional: true),
+        super._();
+
+  final String? url;
+  final String reason;
+  final String? environmentId;
+  final String? label;
+  final String? hint;
+  final String? requestedAccess;
+  final String linkStatus;
+  final String? linkedEnvironmentId;
+  final String? linkedLabel;
+  final String? failure;
+}
+
+final class T3FeedbackRequestItem extends T3TurnItem {
+  T3FeedbackRequestItem._(super.wire)
+      : preview = _decodePreview(wire.object('preview')),
+        hasConversationTrace = wire.json['conversationTrace'] != null,
+        feedbackStatus = wire.literal('feedbackStatus', const [
+          'pending',
+          'sent',
+          'declined',
+          'cancelled',
+        ]),
+        super._();
+
+  final Map<String, Object?> preview;
+  final bool hasConversationTrace;
+  final String feedbackStatus;
+
+  static Map<String, Object?> _decodePreview(T3Wire wire) {
+    wire.literal('kind', const [
+      'bug',
+      'confusing',
+      'missing_capability',
+      'wrong_docs',
+      'other',
+    ]);
+    wire.required<String>('subject');
+    wire.required<String>('expected');
+    wire.required<String>('actual');
+    wire.required<String>('workaround');
+    return T3Wire.freezeObject(wire.json);
+  }
+}
+
+final class T3HandoffRequestItem extends T3TurnItem {
+  T3HandoffRequestItem._(super.wire)
+      : environmentId = wire.nullable<String>('environmentId', optional: true),
+        label = wire.nullable<String>('label', optional: true),
+        projectId = wire.nullable<String>('projectId', optional: true),
+        continuationPrompt = wire.nullable<String>(
+          'continuationPrompt',
+          optional: true,
+        ),
+        handoffStatus = wire.literal('handoffStatus', const [
+          'pending',
+          'accepted',
+          'declined',
+          'cancelled',
+        ]),
+        acceptedEnvironmentId = wire.nullable<String>(
+          'acceptedEnvironmentId',
+          optional: true,
+        ),
+        acceptedLabel = wire.nullable<String>('acceptedLabel', optional: true),
+        failure = wire.nullable<String>('failure', optional: true),
+        super._();
+
+  final String? environmentId;
+  final String? label;
+  final String? projectId;
+  final String? continuationPrompt;
+  final String handoffStatus;
+  final String? acceptedEnvironmentId;
+  final String? acceptedLabel;
+  final String? failure;
+}
+
+final class T3ForkItem extends T3TurnItem {
+  T3ForkItem._(super.wire)
+      : sourceType = wire.object('source').literal('type', const [
+          'run',
+          'node',
+          'provider_thread',
+        ]),
+        targetThreadId = wire.id('targetThreadId'),
+        super._();
+
+  final String sourceType;
+  final String targetThreadId;
+}
+
+final class T3ThreadCreatedItem extends T3TurnItem {
+  T3ThreadCreatedItem._(super.wire)
+      : targetThreadId = wire.id('targetThreadId'),
+        targetRunId = wire.nullable<String>('targetRunId', optional: true),
+        targetProviderInstanceId = wire.id('targetProviderInstanceId'),
+        targetModel = wire.id('targetModel'),
+        super._();
+
+  final String targetThreadId;
+  final String? targetRunId;
+  final String targetProviderInstanceId;
+  final String targetModel;
 }
 
 final class T3SubagentItem extends T3TurnItem {

@@ -50,6 +50,78 @@ final class T3RpcService {
     await _client.request('attachments.delete', {'attachmentId': attachmentId});
   }
 
+  Future<void> secretsAnswerRequest(Map<String, Object?> payload) async {
+    await _client.request('secrets.answerRequest', payload);
+  }
+
+  Future<void> agentFeedbackAnswerRequest(Map<String, Object?> payload) async {
+    await _client.request('agentFeedback.answerRequest', payload);
+  }
+
+  Future<Map<String, Object?>> assetsCreateUrl(Map<String, Object?> payload) =>
+      _request('assets.createUrl', payload);
+
+  Future<Map<String, Object?>> getArchivedShellSnapshot() =>
+      _request('orchestration.getArchivedShellSnapshot', {});
+
+  Future<Map<String, Object?>> getFullThreadDiff({
+    required String threadId,
+    required int toTurnCount,
+    bool? ignoreWhitespace,
+  }) =>
+      _request('orchestration.getFullThreadDiff', {
+        'threadId': threadId,
+        'toTurnCount': toTurnCount,
+        if (ignoreWhitespace != null) 'ignoreWhitespace': ignoreWhitespace,
+      });
+
+  Future<Map<String, Object?>> getTurnDiff({
+    required String threadId,
+    required int fromTurnCount,
+    required int toTurnCount,
+    bool? ignoreWhitespace,
+  }) =>
+      _request('orchestration.getTurnDiff', {
+        'threadId': threadId,
+        'fromTurnCount': fromTurnCount,
+        'toTurnCount': toTurnCount,
+        if (ignoreWhitespace != null) 'ignoreWhitespace': ignoreWhitespace,
+      });
+
+  Stream<Map<String, Object?>> subscribeCommandOutput({
+    required String threadId,
+    required String itemId,
+  }) =>
+      _subscribe('orchestration.subscribeCommandOutput', {
+        'threadId': threadId,
+        'itemId': itemId,
+      });
+
+  Stream<Map<String, Object?>?> subscribePromptSuggestion(String threadId) {
+    const tag = 'orchestration.subscribePromptSuggestion';
+    return _client.subscribe(tag, {'threadId': threadId}).map(
+        (value) => value == null ? null : _expectObject(tag, value));
+  }
+
+  Future<Map<String, Object?>> projectsCreateNew({required String name}) =>
+      _request('projects.createNew', {'name': name});
+
+  Future<Map<String, Object?>> projectsMutate(Map<String, Object?> mutation) =>
+      _request('projects.mutate', mutation);
+
+  Future<Map<String, Object?>> searchThreads({
+    required String query,
+    List<String>? projectIds,
+    int? limit,
+    bool? titlesOnly,
+  }) =>
+      _request('orchestration.searchThreads', {
+        'query': query,
+        if (projectIds != null) 'projectIds': projectIds,
+        if (limit != null) 'limit': limit,
+        if (titlesOnly != null) 'titlesOnly': titlesOnly,
+      });
+
   Future<Map<String, Object?>> _request(
     String tag,
     Map<String, Object?> payload,

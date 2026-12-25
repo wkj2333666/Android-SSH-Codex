@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:android_ssh_codex/src/attachments.dart';
 import 'package:android_ssh_codex/src/connection_keep_alive.dart';
+import 'package:android_ssh_codex/src/diagnostics.dart';
 import 'package:android_ssh_codex/src/profiles/host_profile.dart';
 import 'package:android_ssh_codex/src/profiles/profile_store.dart';
 import 'package:android_ssh_codex/src/t3/controller/t3_app_controller.dart';
@@ -15,6 +16,7 @@ import 'package:android_ssh_codex/src/t3/ui/t3_app.dart';
 import 'package:android_ssh_codex/src/t3/ui/t3_thread_view.dart';
 import 'package:android_ssh_codex/src/t3/ui/t3_workspace_view.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_attachment_strip.dart';
+import 'package:android_ssh_codex/src/t3/ui/widgets/t3_diff_sheet.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_downloads_sheet.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_model_picker_sheet.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_port_forwards_sheet.dart';
@@ -28,6 +30,7 @@ import 'package:android_ssh_codex/src/ui/widgets/workspace_pane.dart';
 import 'package:android_ssh_codex/src/ui/widgets/timeline_item.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey, MethodCall;
 import 'package:flutter_math_fork/flutter_math.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
@@ -38,6 +41,13 @@ import '../state/t3_shell_reducer_test.dart' show appThread;
 const _subscribeShell = 'orchestration.subscribeShell';
 const _subscribeThread = 'orchestration.subscribeThread';
 const _dispatchCommand = 'orchestration.dispatchCommand';
+const _archivedSnapshot = 'orchestration.getArchivedShellSnapshot';
+const _fullThreadDiff = 'orchestration.getFullThreadDiff';
+const _promptSuggestion = 'orchestration.subscribePromptSuggestion';
+const _commandOutput = 'orchestration.subscribeCommandOutput';
+const _createProject = 'projects.createNew';
+const _mutateProject = 'projects.mutate';
+const _answerSecret = 'secrets.answerRequest';
 const _forceStopThread = 'orchestration.forceStopThread';
 const _mintAttachment = 'attachments.createUploadUrl';
 const _deleteAttachment = 'attachments.delete';
@@ -484,20 +494,502 @@ void main() {
         findsOneWidget);
   });
 
+  _testApp('foreground lifecycle logs a rejected probe and keeps the session',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    final socket = server.socket..nextProbeError = 'Probe unavailable';
+    final events = <String>[];
+    await Diagnostics.relayWhile((event, _) => events.add(event), () async {
+      for (final state in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      await _finishAnimations(tester);
+    });
+    expect(events, contains('t3.connection.probeFailed'));
+    expect(socket.payload('server.probe'), isEmpty);
+    expect(server.controller.isConnected, isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
+  _testApp('visits unread threads and dispatches thread row actions',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    final socket = server.socket;
+    final thread = _shellThread('thread-1', 'Codex thread', _codex);
+    final unread = {
+      ...thread,
+      'latestVisibleMessage': {
+        'id': 'message-1',
+        'role': 'assistant',
+        'text': 'New reply',
+        'updatedAt': timestamp,
+      },
+    };
+    var sequence = 8;
+    Future<void> publish(Map<String, Object?> thread) async {
+      socket.chunk(_subscribeShell, [
+        {
+          'kind': 'thread.updated',
+          'sequence': ++sequence,
+          'location': 'active',
+          'thread': thread,
+        },
+      ]);
+      await _finishAnimations(tester);
+    }
+
+    Future<void> menu(String action) async {
+      await _tapFinder(
+          tester,
+          find.descendant(
+            of: find.byKey(const ValueKey('thread-1')),
+            matching: find.byTooltip('Thread actions'),
+          ));
+      await _tap(tester, action);
+    }
+
+    await publish(unread);
+    expect(find.byTooltip('Unread'), findsOneWidget);
+    await server.openExistingThread(tester);
+    expect(
+        socket.commands.single,
+        allOf(
+          containsPair('type', 'thread.visit'),
+          containsPair('threadId', 'thread-1'),
+          containsPair('opened', true),
+        ));
+    await _tapTooltip(tester, 'Back to threads');
+    await menu('Mark read');
+    expect(socket.commands.last['type'], 'thread.visit');
+    await publish({...unread, 'lastVisitedAt': timestamp});
+    expect(find.byTooltip('Unread'), findsNothing);
+    await menu('Mark unread');
+    expect(socket.commands.last['type'], 'thread.mark-unread');
+
+    await menu('Settle');
+    expect(socket.commands.last['type'], 'thread.settle');
+    await publish({...thread, 'settledAt': timestamp});
+    expect(find.byTooltip('Settled'), findsOneWidget);
+    await menu('Unsettle');
+    expect(socket.commands.last['type'], 'thread.unsettle');
+    await publish(thread);
+    expect(find.byTooltip('Settled'), findsNothing);
+
+    await menu('Fork');
+    final fork = socket.commands.last;
+    expect(fork['type'], 'thread.fork');
+    expect(fork['sourceThreadId'], 'thread-1');
+    expect(
+        socket.payload(_subscribeThread)['threadId'], fork['targetThreadId']);
+    await _tapTooltip(tester, 'Back to threads');
+    await menu('Delete');
+    expect(find.text('Delete thread permanently?'), findsOneWidget);
+    expect(socket.commands.last, fork);
+    await _tap(tester, 'Delete');
+    expect(
+        socket.commands.last,
+        allOf(
+          containsPair('type', 'thread.delete'),
+          containsPair('threadId', 'thread-1'),
+        ));
+  });
+
+  _testApp(
+      'refreshes the shell and manages archived threads from the workspace',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    final socket = server.socket;
+    final originalSubscription = socket.requestId(_subscribeShell);
+    final gesture = await tester.startGesture(
+      tester.getCenter(find.text('Codex thread')),
+    );
+    await gesture.moveBy(const Offset(0, 24));
+    await tester.pump();
+    await gesture.moveBy(const Offset(0, 250));
+    await tester.pump();
+    expect(find.byType(RefreshProgressIndicator), findsOneWidget);
+    await gesture.up();
+    await _finishAnimations(tester);
+    // Stream cancellation can complete on the real event loop.
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pump();
+    expect(socket.requestId(_subscribeShell), isNot(originalSubscription));
+    expect(socket.payload(_subscribeShell), isNot(contains('afterSequence')));
+    socket.chunk(_subscribeShell, [
+      _shellSnapshot,
+      {'kind': 'synchronized'},
+    ]);
+    await _finishAnimations(tester);
+    expect(server.controller.isShellStale, isFalse);
+
+    socket.archived = [
+      {
+        ..._shellThread('archived-1', 'Restore thread', _codex),
+        'archivedAt': timestamp
+      },
+      {
+        ..._shellThread('archived-2', 'Remove thread', _codex),
+        'archivedAt': timestamp
+      },
+    ];
+    await _tapTooltip(tester, 'Archived threads');
+    expect(socket.payload(_archivedSnapshot), isEmpty);
+    expect(find.text('Restore thread'), findsOneWidget);
+    expect(find.text('Remove thread'), findsOneWidget);
+    await _tapFinder(
+        tester,
+        find.descendant(
+          of: find.byKey(const ValueKey('archived-1')),
+          matching: find.text('Unarchive'),
+        ));
+    expect(
+        socket.commands.last,
+        allOf(
+          containsPair('type', 'thread.unarchive'),
+          containsPair('threadId', 'archived-1'),
+        ));
+    expect(find.text('Restore thread'), findsNothing);
+    await _tap(tester, 'Delete');
+    expect(find.text('Delete thread permanently?'), findsOneWidget);
+    await _tap(tester, 'Delete');
+    expect(
+        socket.commands.last,
+        allOf(
+          containsPair('type', 'thread.delete'),
+          containsPair('threadId', 'archived-2'),
+        ));
+    expect(find.text('No archived threads'), findsOneWidget);
+  });
+
+  _testApp('creates, selects, updates, archives and deletes projects',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    final socket = server.socket;
+    var sequence = 8;
+    Future<void> menu(String action) async {
+      await _tapTooltip(tester, 'Project actions');
+      await _tap(tester, action);
+    }
+
+    Future<void> publish(Map<String, Object?> project) async {
+      socket.chunk(_subscribeShell, [
+        {'kind': 'project.updated', 'sequence': ++sequence, 'project': project},
+      ]);
+      await _finishAnimations(tester);
+    }
+
+    String? selectedProject() => tester
+        .widget<T3WorkspaceView>(find.byType(T3WorkspaceView))
+        .selectedProject
+        ?.id;
+
+    await menu('New project');
+    final dialogFields = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(dialogFields, 'Fresh project');
+    await _tap(tester, 'Create');
+    expect(socket.payload(_createProject), {'name': 'Fresh project'});
+    await publish(_project('fresh-project', 'Fresh project'));
+    expect(selectedProject(), 'fresh-project');
+
+    await menu('New project');
+    await _tap(tester, 'Existing folder');
+    await tester.enterText(dialogFields.first, 'Existing project');
+    await tester.enterText(dialogFields.last, '/workspace/existing');
+    await _tap(tester, 'Create folder if missing');
+    await _tap(tester, 'Create');
+    final created = socket.payload(_mutateProject);
+    final id = created['projectId'] as String;
+    expect(
+        created,
+        allOf(
+          containsPair('type', 'project.create'),
+          containsPair('title', 'Existing project'),
+          containsPair('workspaceRoot', '/workspace/existing'),
+          containsPair('createWorkspaceRootIfMissing', true),
+        ));
+    var project = {
+      ..._project(id, 'Existing project'),
+      'workspaceRoot': '/workspace/existing',
+    };
+    await publish(project);
+    expect(selectedProject(), id);
+
+    await menu('Rename project');
+    await tester.enterText(dialogFields, 'Renamed project');
+    await _tap(tester, 'Save');
+    expect(
+        socket.payload(_mutateProject),
+        allOf(
+          containsPair('type', 'project.update'),
+          containsPair('projectId', id),
+          containsPair('title', 'Renamed project'),
+        ));
+    project = {...project, 'title': 'Renamed project'};
+    await publish(project);
+
+    await menu('Pin project');
+    expect(socket.payload(_mutateProject), containsPair('pinned', true));
+    project = {...project, 'pinnedAt': timestamp};
+    await publish(project);
+    await menu('Unpin project');
+    expect(socket.payload(_mutateProject), containsPair('pinned', false));
+
+    await menu('Archive project');
+    expect(socket.payload(_mutateProject), containsPair('archived', true));
+    await publish({...project, 'archivedAt': timestamp});
+    expect(selectedProject(), 'project-1');
+
+    socket.chunk(_subscribeShell, [
+      {
+        'kind': 'thread.updated',
+        'sequence': ++sequence,
+        'location': 'archive',
+        'thread': {
+          ..._shellThread('archived-1', 'Archived thread', _codex),
+          'archivedAt': timestamp,
+        },
+      },
+    ]);
+    await _finishAnimations(tester);
+    await menu('Delete project');
+    expect(find.text('Delete "App project" and its threads?'), findsOneWidget);
+    await _tap(tester, 'Delete');
+    expect(
+        socket.payload(_mutateProject),
+        allOf(
+          containsPair('type', 'project.delete'),
+          containsPair('projectId', 'project-1'),
+          containsPair('force', true),
+        ));
+    expect(socket.payload(_mutateProject)['expectedThreadIds'],
+        unorderedEquals(['thread-1', 'thread-2', 'archived-1']));
+  });
+
+  _testApp('accepts suggestions, sends with explicit modes and restores drafts',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(tester, activeRun: true);
+    final socket = server.socket;
+    final composer = _hint('Message T3');
+    final picker = find.byKey(const Key('t3-send-mode-picker'));
+    final suggestion = find.byKey(const Key('t3-prompt-suggestion'));
+    String draft() => tester.widget<TextField>(composer).controller!.text;
+
+    socket.chunk(_promptSuggestion, [
+      {'runId': 'run-1', 'text': 'Suggested follow-up'},
+    ]);
+    await _finishAnimations(tester);
+    await _tapFinder(tester, suggestion);
+    expect(draft(), 'Suggested follow-up');
+    expect(suggestion, findsNothing);
+    expect(server.controller.promptSuggestion, isNull);
+
+    await _tapFinder(tester, picker);
+    await _tap(tester, 'Steer — redirect active run');
+    await _tapTooltip(tester, 'Steer current run');
+    expect(socket.commands.last['dispatchMode'],
+        {'type': 'steer_active', 'targetRunId': 'run-1'});
+    expect(server.controller.draftTextForThread('thread-1'), isEmpty);
+
+    socket.chunk(_promptSuggestion, [
+      {'runId': 'run-1', 'text': 'Queue this next'},
+    ]);
+    await _finishAnimations(tester);
+    await _tapFinder(tester, composer);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+    expect(draft(), 'Queue this next');
+    await _tapFinder(tester, picker);
+    await _tap(tester, 'Queue — send after active run');
+    await _tapFinder(tester, composer);
+    expect(find.byTooltip('Queue message'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await _finishAnimations(tester);
+    expect(
+        socket.commands.last['dispatchMode'], {'type': 'queue_after_active'});
+    expect(socket.commands.last['explicitQueue'], isTrue);
+
+    await tester.enterText(composer, 'Draft in Codex');
+    await _tapTooltip(tester, 'Back to threads');
+    await _tap(tester, 'Antigravity thread');
+    socket.chunk(_subscribeThread, [
+      _threadSnapshot(id: 'thread-2', model: _antigravity, queuedRun: true),
+    ]);
+    await _finishAnimations(tester);
+    expect(draft(), isEmpty);
+    await _tapFinder(tester, picker);
+    final steer = find.ancestor(
+      of: find.text('Steer — redirect active run'),
+      matching: find.byWidgetPredicate((widget) => widget is PopupMenuItem),
+    );
+    expect(tester.widget<PopupMenuItem>(steer).enabled, isFalse);
+    await tester.binding.handlePopRoute();
+    await _finishAnimations(tester);
+    await tester.enterText(composer, 'Draft in Antigravity');
+    await _tapTooltip(tester, 'Back to threads');
+    await server.openExistingThread(tester, activeRun: true);
+    expect(draft(), 'Draft in Codex');
+    expect(find.byTooltip('Send message'), findsOneWidget);
+    await _tapTooltip(tester, 'Back to threads');
+    await _tap(tester, 'Antigravity thread');
+    expect(draft(), 'Draft in Antigravity');
+  });
+
+  _testApp('loads diffs and wires secrets, plans and grouped activity',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    final snapshot = _threadSnapshot(items: [
+      {
+        ...turnItem('secret_request', id: 'secret-1', ordinal: 1),
+        'label': 'API token',
+        'reason': 'Authenticate the request',
+        'placeholder': 'Paste token',
+        'url': 'https://example.test/account',
+        'secretStatus': 'pending',
+      },
+      {
+        ...turnItem('proposed_plan', id: 'plan-item', ordinal: 2),
+        'planId': 'plan-1',
+        'markdown': 'Review the release notes',
+        'streaming': false,
+      },
+      {
+        ...turnItem('command_execution', id: 'command-1', ordinal: 3),
+        'status': 'running',
+        'input': 'echo hello',
+      },
+      {
+        ...turnItem('subagent', id: 'subagent-item', ordinal: 4),
+        'subagentId': 'subagent-1',
+        'origin': 'app_owned',
+        'driver': 'codex',
+        'providerInstanceId': 'codex',
+        'childThreadId': 'thread-2',
+        'prompt': 'Review the changes',
+        'result': null,
+      },
+    ]);
+    final projection = snapshot['projection'] as Map<String, Object?>;
+    final thread = projection['thread'] as Map<String, Object?>;
+    thread['interactionMode'] = 'plan';
+    await server.openExistingThread(tester, snapshot: snapshot);
+    final socket = server.socket;
+
+    await _tapTooltip(tester, 'View diff');
+    expect(find.byType(T3DiffSheet), findsOneWidget);
+    expect(find.text('+new line', findRichText: true), findsOneWidget);
+    expect(
+        socket.payload(_fullThreadDiff),
+        allOf(
+          containsPair('threadId', 'thread-1'),
+          containsPair('ignoreWhitespace', false),
+        ));
+    await _tap(tester, 'Ignore whitespace');
+    expect(socket.payload(_fullThreadDiff),
+        containsPair('ignoreWhitespace', true));
+    await tester.binding.handlePopRoute();
+    await _finishAnimations(tester);
+
+    await _tap(tester, 'Open page');
+    expect(server.openedUris, [Uri.parse('https://example.test/account')]);
+    await tester.enterText(_hint('Paste token'), 'fixture-token');
+    await _tap(tester, 'Save');
+    expect(socket.payload(_answerSecret), {
+      'threadId': 'thread-1',
+      'turnItemId': 'secret-1',
+      'answer': {'type': 'save', 'secret': 'fixture-token'},
+    });
+
+    await _tap(tester, 'Implement plan');
+    expect(socket.commands.map((command) => command['type']), [
+      'thread.interaction-mode.set',
+      'message.dispatch',
+    ]);
+    expect(
+        socket.commands.last,
+        allOf(
+          containsPair('text', 'Implement the plan.'),
+          containsPair(
+              'sourcePlanRef', {'threadId': 'thread-1', 'planId': 'plan-1'}),
+        ));
+
+    await _tap(tester, '2 work events');
+    await _tap(tester, 'Command execution');
+    expect(socket.payload(_commandOutput),
+        {'threadId': 'thread-1', 'itemId': 'command-1'});
+    socket.chunk(_commandOutput, [
+      {
+        'kind': 'replace',
+        'text': 'Live command output',
+        'running': true,
+        'truncated': false
+      },
+    ]);
+    await _finishAnimations(tester);
+    expect(
+        find.text('Live command output', findRichText: true), findsOneWidget);
+    await _tap(tester, 'Subagent');
+    await _tap(tester, 'Open child thread');
+    expect(socket.payload(_subscribeThread)['threadId'], 'thread-2');
+  });
+
   _testApp('confirms a Markdown remote file and downloads from the project',
       (tester, server) async {
     final workerResult = Completer<SavedDownload>();
     server.downloadResult = workerResult.future;
+    final calls = <MethodCall>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(PublicDownloadStorage.channel,
+        (call) async {
+      calls.add(call);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(
+        PublicDownloadStorage.channel, null));
     await server.mountWorkspace(tester);
+    await _tapTooltip(tester, 'Downloads');
+    expect(find.text('Save to: Downloads/RemoteT3'), findsOneWidget);
+    await _tap(tester, 'Change');
+    await tester.enterText(find.byType(TextFormField), 'RemoteT3/Docs');
+    await _tap(tester, 'Save');
+    expect(calls.single.method, 'setFolder');
+    expect(calls.single.arguments, {'folder': 'RemoteT3/Docs'});
+    expect(find.text('Save to: Downloads/RemoteT3/Docs'), findsOneWidget);
+    expect(await server._store.readWorkspace(),
+        containsPair('downloadFolder', 'RemoteT3/Docs'));
+    final restored = T3AppController(store: server._store);
+    try {
+      await restored.initialize();
+      expect(restored.downloadFolder, 'RemoteT3/Docs');
+      expect(PublicDownloadStorage.currentLocation, 'Downloads/RemoteT3/Docs');
+    } finally {
+      restored.dispose();
+    }
+    await tester.binding.handlePopRoute();
+    await _finishAnimations(tester);
     await _tapFinder(tester, find.byType(DropdownButtonFormField<String>));
     await _tap(tester, 'Other project');
     await _tapFinder(tester, _modeTab('Threads'));
     await server.openExistingThread(tester, items: [
-      _assistant('report', 1, '[Remote report](reports/latest%20build.txt)'),
+      _assistant('report', 1, '[Remote report](reports/latest%20build.zip)'),
     ]);
     await _tapMarkdownLink(tester, 'Remote report');
     await _finishAnimations(tester);
     expect(find.text('Download remote file?'), findsOneWidget);
+    expect(
+        find.textContaining('Saves to Downloads/RemoteT3/Docs',
+            findRichText: true),
+        findsOneWidget);
     expect(server.controller.downloadQueue.entries, isEmpty);
     await _tap(tester, 'Cancel');
     expect(server.downloads, isEmpty);
@@ -507,7 +999,7 @@ void main() {
     await _tap(tester, 'Download');
     final entry = server.controller.downloadQueue.entries.single;
     expect(server.downloads, [same(entry)]);
-    expect(entry.path, '/workspace/project-1/reports/latest build.txt');
+    expect(entry.path, '/workspace/project-1/reports/latest build.zip');
     expect(entry.hostId, 'host-1');
     expect(entry.state, DownloadState.transferring);
     await _tapTooltip(tester, 'Back to threads');
@@ -518,10 +1010,10 @@ void main() {
     expect(badge.isLabelVisible, isTrue);
     expect((badge.label as Text).data, '1');
     workerResult.complete(
-        (name: 'latest build.txt', uri: 'content://downloads/report'));
+        (name: 'latest build.zip', uri: 'content://downloads/report'));
     await _finishAnimations(tester);
     await _tapTooltip(tester, 'Downloads');
-    expect(find.text('latest build.txt'), findsOneWidget);
+    expect(find.text('latest build.zip'), findsOneWidget);
     await _tap(tester, 'Open');
     expect(server.openedDownloads, [same(entry)]);
   });
@@ -1435,6 +1927,7 @@ void _testApp(
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     final server = _Server();
+    final originalDownloadFolder = PublicDownloadStorage.folder;
     try {
       await test(tester, server);
     } finally {
@@ -1443,6 +1936,7 @@ void _testApp(
       await tester.pump(const Duration(seconds: 3));
       await disconnect;
       server.controller.dispose();
+      PublicDownloadStorage.configureFolder(originalDownloadFolder);
       await tester.pump();
     }
   });
@@ -1721,8 +2215,10 @@ final class _Socket extends Fake implements WebSocketChannel {
   final _sent = <Map<String, Object?>>[];
   bool holdDispatch = false;
   String? nextDispatchError;
+  String? nextProbeError;
   int _attachmentIds = 0;
   final deletedAttachments = <String>[];
+  List<Map<String, Object?>> archived = [];
 
   @override
   final Future<void> ready = Future.value();
@@ -1786,9 +2282,11 @@ final class _Socket extends Fake implements WebSocketChannel {
     _sent.add(frame);
     final tag = frame['tag'];
     if (tag == _dispatchCommand && holdDispatch) return;
-    if (tag == _deleteAttachment) {
-      deletedAttachments
-          .add(payload(_deleteAttachment)['attachmentId'] as String);
+    if (tag == _deleteAttachment || tag == _answerSecret) {
+      if (tag == _deleteAttachment) {
+        deletedAttachments
+            .add(payload(_deleteAttachment)['attachmentId'] as String);
+      }
       _receive({
         '_tag': 'Exit',
         'requestId': frame['id'],
@@ -1798,6 +2296,19 @@ final class _Socket extends Fake implements WebSocketChannel {
     }
     final result = switch (tag) {
       'server.getConfig' => config,
+      'server.probe' => <String, Object?>{},
+      _archivedSnapshot => {
+          'projects': [_project('project-1', 'App project')],
+          'threads': archived,
+        },
+      _fullThreadDiff => {
+          'threadId': payload(_fullThreadDiff)['threadId'],
+          'fromTurnCount': 0,
+          'toTurnCount': payload(_fullThreadDiff)['toTurnCount'],
+          'diff': '-old line\n+new line',
+        },
+      _createProject => {'projectId': 'fresh-project'},
+      _mutateProject => {'sequence': 13},
       _dispatchCommand => {'sequence': 13},
       _forceStopThread => {'stopped': true},
       _mintAttachment => {'attachmentId': 'attachment-${++_attachmentIds}'},
@@ -1805,8 +2316,13 @@ final class _Socket extends Fake implements WebSocketChannel {
     };
     if (result == null) return;
 
-    final error = tag == _dispatchCommand ? nextDispatchError : null;
-    if (error != null) nextDispatchError = null;
+    final error = switch (tag) {
+      _dispatchCommand => nextDispatchError,
+      'server.probe' => nextProbeError,
+      _ => null,
+    };
+    if (tag == _dispatchCommand) nextDispatchError = null;
+    if (tag == 'server.probe') nextProbeError = null;
     _receive({
       '_tag': 'Exit',
       'requestId': frame['id'],
