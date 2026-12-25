@@ -4,8 +4,6 @@ import 'dart:typed_data';
 
 import 'package:android_ssh_codex/src/t3/transport/t3_asset_loader.dart';
 import 'package:flutter_test/flutter_test.dart';
-// ignore: depend_on_referenced_packages
-import 'package:http/http.dart' as http;
 
 const _assetPath = '/api/assets/signed_token.part-2/preview%20image.png';
 const _imageBytes = [0, 137, 255, 10, 128];
@@ -18,21 +16,67 @@ TypeMatcher<T3AssetLoadException> _failure(
         .having((error) => error.reason, 'reason', reason)
         .having((error) => error.statusCode, 'statusCode', statusCode);
 
-final class _StreamingClient extends http.BaseClient {
+final class _StreamingClient extends Fake implements HttpClient {
   _StreamingClient(this.response);
 
-  final http.StreamedResponse response;
-  late http.BaseRequest request;
-  bool closed = false;
+  final HttpClientResponse response;
+  late Uri requestedUrl;
+  bool forceClosed = false;
 
   @override
-  Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    this.request = request;
-    return response;
+  Future<HttpClientRequest> getUrl(Uri url) async {
+    requestedUrl = url;
+    return _StreamingRequest(response);
   }
 
   @override
-  void close() => closed = true;
+  void close({bool force = false}) => forceClosed = force;
+}
+
+final class _StreamingRequest extends Fake implements HttpClientRequest {
+  _StreamingRequest(this.response);
+
+  final HttpClientResponse response;
+
+  @override
+  final HttpHeaders headers = _RequestHeaders();
+
+  @override
+  bool followRedirects = true;
+
+  @override
+  Future<HttpClientResponse> close() async => response;
+}
+
+final class _RequestHeaders extends Fake implements HttpHeaders {
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {}
+}
+
+final class _StreamingResponse extends Fake implements HttpClientResponse {
+  _StreamingResponse(this.body, {this.contentLength = -1});
+
+  final Stream<List<int>> body;
+
+  @override
+  final int contentLength;
+
+  @override
+  int get statusCode => HttpStatus.ok;
+
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int>)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) =>
+      body.listen(
+        onData,
+        onError: onError,
+        onDone: onDone,
+        cancelOnError: cancelOnError,
+      );
 }
 
 void main() {
@@ -165,18 +209,20 @@ void main() {
     },
   );
 
-  test('preserves the IPv6 loopback origin and closes the injected client',
-      () async {
-    final client = _StreamingClient(
-      http.StreamedResponse(Stream.value(_imageBytes), HttpStatus.ok),
-    );
-    loader = T3AssetLoader(httpClientFactory: () => client);
-    final ipv6 = Uri.parse('http://[::1]:12345');
+  test(
+    'preserves the IPv6 loopback origin and closes the injected client',
+    () async {
+      final client = _StreamingClient(
+        _StreamingResponse(Stream.value(_imageBytes)),
+      );
+      loader = T3AssetLoader(httpClientFactory: () => client);
+      final ipv6 = Uri.parse('http://[::1]:12345');
 
-    expect(await load(url: ipv6), _imageBytes);
-    expect(client.request.url, Uri.parse('$ipv6$_assetPath'));
-    expect(client.closed, isTrue);
-  });
+      expect(await load(url: ipv6), _imageBytes);
+      expect(client.requestedUrl, Uri.parse('$ipv6$_assetPath'));
+      expect(client.forceClosed, isTrue);
+    },
+  );
 
   test(
     'disables caching at zero capacity while sharing in-flight work',
@@ -198,7 +244,7 @@ void main() {
   );
 
   test(
-    'clearing during a download prevents it from refilling the cache',
+    'clearing during a download starts a fresh load and only caches its bytes',
     () async {
       final requestStarted = Completer<void>();
       final releaseResponse = Completer<void>();
@@ -211,16 +257,19 @@ void main() {
       final pending = load();
       await requestStarted.future;
       loader.clearCache();
-      final concurrent = load();
+      final mintGate = Completer<void>();
+      final reloading = load(mintGate: mintGate);
       releaseResponse.complete();
       final bytes = await pending;
-      expect(await concurrent, same(bytes));
-      expect(mints, hasLength(1));
+      expect(mints, hasLength(2));
       expect(requests, hasLength(1));
 
       respond = sendImage;
-      final reloaded = await load();
+      final concurrent = load(mintGate: mintGate);
+      mintGate.complete();
+      final reloaded = await reloading;
       expect(reloaded, isNot(same(bytes)));
+      expect(await concurrent, same(reloaded));
       expect(await load(), same(reloaded));
       expect(mints, hasLength(2));
       expect(requests, hasLength(2));
@@ -312,22 +361,48 @@ void main() {
     },
   );
 
-  for (final status in [HttpStatus.notFound, HttpStatus.found]) {
-    test('reports HTTP $status after a single request', () async {
+  test('reports HTTP 404 after a single request', () async {
+    respond = (response) async {
+      response.statusCode = HttpStatus.notFound;
+      await response.close();
+    };
+    await expectLater(
+      load(),
+      throwsA(
+        _failure(
+          T3AssetLoadFailureReason.httpError,
+          statusCode: HttpStatus.notFound,
+        ),
+      ),
+    );
+    expect(requests, hasLength(1));
+  });
+
+  test(
+    'reports HTTP 302 without requesting the redirect destination',
+    () async {
       respond = (response) async {
-        response.statusCode = status;
-        response.headers.set(HttpHeaders.locationHeader, '/redirected');
-        await response.close();
+        if (requests.last.path == '/redirected') {
+          await sendImage(response);
+          return;
+        }
+        await response.redirect(
+          Uri.parse('/redirected'),
+          status: HttpStatus.found,
+        );
       };
       await expectLater(
         load(),
         throwsA(
-          _failure(T3AssetLoadFailureReason.httpError, statusCode: status),
+          _failure(
+            T3AssetLoadFailureReason.httpError,
+            statusCode: HttpStatus.found,
+          ),
         ),
       );
-      expect(requests, hasLength(1));
-    });
-  }
+      expect(requests.map((request) => request.path), [_assetPath]);
+    },
+  );
 
   test('rejects an oversized content length before reading the body', () async {
     var listened = false;
@@ -335,9 +410,7 @@ void main() {
       listened = true;
       controller.closeSync();
     });
-    final client = _StreamingClient(
-      http.StreamedResponse(body, HttpStatus.ok, contentLength: 4),
-    );
+    final client = _StreamingClient(_StreamingResponse(body, contentLength: 4));
     loader = T3AssetLoader(maxBytes: 3, httpClientFactory: () => client);
 
     await expectLater(
@@ -345,7 +418,19 @@ void main() {
       throwsA(_failure(T3AssetLoadFailureReason.tooLarge)),
     );
     expect(listened, isFalse);
-    expect(client.closed, isTrue);
+    expect(client.forceClosed, isTrue);
+  });
+
+  test('loads a chunked response within the byte limit', () async {
+    loader = T3AssetLoader(maxBytes: _imageBytes.length);
+    respond = (response) async {
+      response.headers.chunkedTransferEncoding = true;
+      response.add(_imageBytes);
+      await response.close();
+    };
+
+    expect(await load(), _imageBytes);
+    expect(requests, hasLength(1));
   });
 
   test('aborts a chunked download once it exceeds the byte limit', () async {

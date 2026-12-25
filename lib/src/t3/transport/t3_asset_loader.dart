@@ -2,12 +2,6 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-// package:http is supplied by a locked transitive dependency.
-// ignore: depend_on_referenced_packages
-import 'package:http/http.dart' as http;
-// ignore: depend_on_referenced_packages
-import 'package:http/io_client.dart';
-
 enum T3AssetLoadFailureReason {
   invalidInput,
   invalidUrl,
@@ -35,7 +29,7 @@ final class T3AssetLoadException implements Exception {
 
 final class T3AssetLoader {
   T3AssetLoader({
-    http.Client Function()? httpClientFactory,
+    HttpClient Function()? httpClientFactory,
     int maxBytes = 10 * 1024 * 1024,
     int maxCacheEntries = 32,
   })  : _httpClientFactory = httpClientFactory ?? _createClient,
@@ -55,7 +49,7 @@ final class T3AssetLoader {
   static const _loopbackHosts = {'127.0.0.1', 'localhost', '::1'};
   static const _maxRelativeUrlLength = 16384;
 
-  final http.Client Function() _httpClientFactory;
+  final HttpClient Function() _httpClientFactory;
   final int _maxBytes;
   final int _maxCacheEntries;
   final _cache = <(String, String), Uint8List>{};
@@ -136,13 +130,18 @@ final class T3AssetLoader {
       }
       return bytes;
     } finally {
-      unawaited(_inFlight.remove(key));
+      if (identical(_inFlight[key], load)) {
+        // Removing the completed future is a synchronous map operation.
+        // ignore: unawaited_futures
+        _inFlight.remove(key);
+      }
     }
   }
 
   void clearCache() {
     _cacheGeneration++;
     _cache.clear();
+    _inFlight.clear();
   }
 
   static Uri _resolveAssetUrl(Uri base, Object? relativeUrl) {
@@ -167,13 +166,16 @@ final class T3AssetLoader {
   }
 
   Future<Uint8List> _download(Uri url, String accessToken) async {
-    http.Client? client;
+    HttpClient? client;
     try {
       client = _httpClientFactory();
-      final request = http.Request('GET', url)
-        ..followRedirects = false
-        ..headers[HttpHeaders.authorizationHeader] = 'Bearer $accessToken';
-      final response = await client.send(request);
+      final request = await client.getUrl(url);
+      request.followRedirects = false;
+      request.headers.set(
+        HttpHeaders.authorizationHeader,
+        'Bearer $accessToken',
+      );
+      final response = await request.close();
       if (response.statusCode != HttpStatus.ok) {
         throw T3AssetLoadException(
           reason: T3AssetLoadFailureReason.httpError,
@@ -182,12 +184,12 @@ final class T3AssetLoader {
         );
       }
       final contentLength = response.contentLength;
-      if (contentLength != null && contentLength > _maxBytes) {
+      if (contentLength > _maxBytes) {
         throw _tooLarge();
       }
 
       final bytes = BytesBuilder(copy: false);
-      await for (final chunk in response.stream) {
+      await for (final chunk in response) {
         if (bytes.length + chunk.length > _maxBytes) {
           throw _tooLarge();
         }
@@ -209,7 +211,7 @@ final class T3AssetLoader {
         cause: error,
       );
     } finally {
-      client?.close();
+      client?.close(force: true);
     }
   }
 
@@ -218,6 +220,6 @@ final class T3AssetLoader {
         message: 'The T3 attachment asset exceeds the $_maxBytes-byte limit.',
       );
 
-  static http.Client _createClient() =>
-      IOClient(HttpClient()..findProxy = (_) => 'DIRECT');
+  static HttpClient _createClient() =>
+      HttpClient()..findProxy = (_) => 'DIRECT';
 }
