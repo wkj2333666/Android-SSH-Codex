@@ -45,6 +45,10 @@
 13. **No Background/Foreground Lifecycle (`ConnectionLifecycle`) or Network Switch Recovery (`ConnectionNetwork`)**: returning from background or switching Wi-Fi/5G does not immediately probe/reconnect T3 SSH+RPC.
 14. **Incomplete `RemoteFileActions` in `T3App`**: only `download` is wired; `previewVideo`, `previewDocument`, `previewVisualization`, `documentWorkingDirectory`, and `cancelDownload` are omitted.
 15. **No Diagnostics Export/Clear Action in `T3App`**: T3 records diagnostics events but exposes no UI menu to export/clear them on Android.
+16. **Broken T3 Download Save & Unconfigurable Download Location**:
+    - **Critical Bug**: `T3AppController._publishQueuedDownload` creates temp staging dirs prefixed `t3-download-`, whereas ALL 5 native Android validators (`PublicDownloads.kt`, `AttachmentDownloads.kt`, `VideoPreviewActivity.kt`, `PdfPageService.kt`, `BrowserPreviewActivity.kt`) require `codex-download-` — causing T3 file downloads to fail on real Android devices!
+    - **Hardcoded `Downloads/RemoteCodex`**: `PublicDownloads.kt`, `AttachmentDownloads.kt`, and `PublicDownloadStorage.location` hardcode `Downloads/RemoteCodex` even when running as `Android SSH T3`.
+    - **Missing Download Location UI**: `T3DownloadsSheet` neither displays the download folder, nor offers "Open downloads folder", nor allows changing the save subfolder under `Downloads/` (e.g. `Downloads/RemoteT3`, `Downloads`, or a custom subfolder), nor offers per-item "Show in Downloads".
 
 ---
 
