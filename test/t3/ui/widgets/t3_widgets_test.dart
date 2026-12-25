@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:android_ssh_codex/src/t3/model/t3_server_config.dart';
 import 'package:android_ssh_codex/src/t3/model/t3_thread_models.dart';
@@ -6,9 +7,12 @@ import 'package:android_ssh_codex/src/t3/model/t3_turn_item.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_approval_card.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_model_picker_sheet.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_provider_badge.dart';
+import 'package:android_ssh_codex/src/t3/ui/widgets/t3_secret_request_card.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_turn_item_tile.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_user_input_card.dart';
+import 'package:android_ssh_codex/src/ui/preview_browser.dart';
 import 'package:android_ssh_codex/src/ui/widgets/markdown_content.dart';
+import 'package:android_ssh_codex/src/ui/widgets/timeline_item.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_math_fork/flutter_math.dart';
@@ -186,6 +190,527 @@ void main() {
       }
     });
   }
+
+  final imageBytes = base64Decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+  );
+  const attachments = [
+    {
+      'id': 'image-42',
+      'type': 'image',
+      'name': 'photo.png',
+      'mimeType': 'image/png',
+    },
+    {'id': 'file-23', 'type': 'file', 'name': 'notes.txt', 'sizeBytes': 2048},
+  ];
+
+  for (final type in ['user_message', 'assistant_message']) {
+    testWidgets(
+        '$type loads images and shows file attachments inside the bubble',
+        (tester) async {
+      final isUser = type == 'user_message';
+      final item = _item(type, {
+        ...messages[type]!,
+        'text': isUser ? '' : 'Attached below',
+        'streaming': false,
+        'attachments': attachments,
+      });
+      final reads = <(String, String?, String?)>[];
+      final attempts = [Completer<Uint8List>(), Completer<Uint8List>()];
+
+      await _pumpCard(
+        tester,
+        T3TurnItemTile(
+          item: item,
+          loadAttachmentImage: ({required attachmentId, fileName, mimeType}) {
+            reads.add((attachmentId, fileName, mimeType));
+            return attempts[reads.length - 1].future;
+          },
+        ),
+      );
+      final bubble = find.byType(TimelineMessageBubble);
+      Finder inside(Finder finder) =>
+          find.descendant(of: bubble, matching: finder);
+      expect(inside(find.byType(MarkdownContent)),
+          isUser ? findsNothing : findsOneWidget);
+      expect(inside(find.byType(CircularProgressIndicator)), findsOneWidget);
+      expect(inside(find.byIcon(Icons.attach_file)), findsOneWidget);
+      expect(inside(find.text('notes.txt · 2.0 KiB')), findsOneWidget);
+
+      attempts.first.completeError(StateError('Image fetch failed'));
+      await tester.pumpAndSettle();
+      final retry = inside(find.text('Image unavailable · Retry'));
+      expect(retry, findsOneWidget);
+      await tester.tap(retry);
+      await tester.pump();
+      expect(inside(find.byType(CircularProgressIndicator)), findsOneWidget);
+      attempts.last.complete(imageBytes);
+      final thumbnail = inside(find.byType(Image));
+      // Image validation uses the engine's real asynchronous decoder.
+      for (var attempt = 0;
+          attempt < 20 && thumbnail.evaluate().isEmpty;
+          attempt++) {
+        await tester.pump();
+        await tester.runAsync(() => Future<void>.delayed(
+              const Duration(milliseconds: 20),
+            ));
+      }
+      await tester.pump();
+      expect(retry, findsNothing);
+      expect(reads, List.filled(2, ('image-42', 'photo.png', 'image/png')));
+      final image = tester.widget<Image>(thumbnail);
+      expect(image.image, isA<MemoryImage>());
+      expect(image.semanticLabel, 'photo.png');
+      expect(tester.getSize(thumbnail).width, lessThanOrEqualTo(320));
+      expect(tester.getSize(thumbnail).height, lessThanOrEqualTo(220));
+
+      await _tap(tester, thumbnail);
+      expect(find.byType(ImagePreviewPage), findsOneWidget);
+      expect(find.text('photo.png'), findsOneWidget);
+    });
+  }
+
+  testWidgets('message shows a named image chip when no loader is available',
+      (tester) async {
+    await _pumpCard(
+      tester,
+      T3TurnItemTile(
+        item: _item('user_message', {
+          ...messages['user_message']!,
+          'text': '',
+          'attachments': [
+            ...attachments,
+            {'id': 'unnamed', 'type': 'file'},
+          ],
+        }),
+      ),
+    );
+    expect(find.byIcon(Icons.image_outlined), findsOneWidget);
+    expect(find.text('photo.png'), findsOneWidget);
+    expect(find.text('unnamed'), findsOneWidget);
+    expect(find.byType(Image), findsNothing);
+  });
+
+  testWidgets('secret tile wires single save, open page and decline',
+      (tester) async {
+    final item = _item('secret_request', {
+      'label': 'API token',
+      'reason': 'Authenticate the request',
+      'placeholder': 'Paste token',
+      'url': 'https://example.test/account',
+      'delivery': 'file',
+      'secretStatus': 'pending',
+    });
+    final saved = <(String, String)>[];
+    final opened = <Uri>[];
+    final declined = <String>[];
+    await _pumpCard(
+      tester,
+      T3TurnItemTile(
+        item: item,
+        onSaveSecretSingle: (id, secret) async => saved.add((id, secret)),
+        onOpenExternalUrl: (uri) async => opened.add(uri),
+        onDeclineSecret: (id) async => declined.add(id),
+      ),
+    );
+    expect(find.byType(T3SecretRequestCard), findsOneWidget);
+    expect(find.text('API token'), findsOneWidget);
+    expect(find.text('Authenticate the request'), findsOneWidget);
+    expect(find.text('Saved to owner-only file for shell commands'),
+        findsOneWidget);
+    final input = find.byType(TextField);
+    expect(tester.widget<TextField>(input).obscureText, isTrue);
+    expect(tester.widget<TextField>(input).decoration?.hintText, 'Paste token');
+
+    await _tap(tester, find.text('Open page'));
+    await tester.enterText(input, ' sample-token ');
+    await tester.pump();
+    await _tap(tester, find.text('Save'));
+    await _tap(tester, find.text('Decline'));
+    expect(opened, [Uri.parse('https://example.test/account')]);
+    expect(saved, [(item.id, 'sample-token')]);
+    expect(declined, [item.id]);
+  });
+
+  testWidgets('secret tile maps field metadata and submits named values',
+      (tester) async {
+    final item = _item('secret_request', {
+      'label': 'Login',
+      'reason': 'Authenticate the request',
+      'secretStatus': 'pending',
+      'fields': [
+        {
+          'name': 'user',
+          'label': 'User',
+          'placeholder': 'Account name',
+          'secret': false
+        },
+        {'name': 'token', 'label': 'Token'},
+        {'name': 'notes', 'label': 'Notes', 'optional': true},
+      ],
+    });
+    final saved = <(String, Map<String, String>)>[];
+    await _pumpCard(
+      tester,
+      T3TurnItemTile(
+        item: item,
+        onSaveSecretFields: (id, values) async => saved.add((id, values)),
+      ),
+    );
+    final user = find.byKey(const ValueKey<String?>('user'));
+    final token = find.byKey(const ValueKey<String?>('token'));
+    expect(tester.widget<TextField>(user).obscureText, isFalse);
+    expect(tester.widget<TextField>(user).decoration?.hintText, 'Account name');
+    expect(tester.widget<TextField>(token).obscureText, isTrue);
+    expect(find.text('Notes (optional)'), findsOneWidget);
+    expect(tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+        isNull);
+
+    await tester.enterText(user, 'sample-user');
+    await tester.enterText(token, 'sample-token');
+    await tester.pump();
+    await _tap(tester, find.text('Save'));
+    expect(saved.single.$1, item.id);
+    expect(saved.single.$2, {'user': 'sample-user', 'token': 'sample-token'});
+  });
+
+  T3TurnItem feedback(String status, {bool trace = true}) =>
+      _item('feedback_request', {
+        'preview': {
+          'kind': 'bug',
+          'subject': 'Editor loses focus',
+          'expected': 'Keep focus',
+          'actual': 'Focus moves',
+          'workaround': 'Tap the editor',
+        },
+        'feedbackStatus': status,
+        if (trace) 'conversationTrace': <String, Object?>{},
+      });
+
+  testWidgets('feedback sends with or without conversation and can be declined',
+      (tester) async {
+    final item = feedback('pending');
+    final responses = <(String, bool, bool?)>[];
+    await _pumpCard(
+      tester,
+      T3TurnItemTile(
+        item: item,
+        onRespondFeedback: (id, {required send, includeConversation}) async {
+          responses.add((id, send, includeConversation));
+        },
+      ),
+    );
+    for (final label in [
+      'Feedback request',
+      'Kind: bug',
+      'Subject: Editor loses focus',
+      'Expected: Keep focus',
+      'Actual: Focus moves',
+      'Workaround: Tap the editor',
+    ]) {
+      expect(find.text(label), findsOneWidget);
+    }
+    await _tap(tester, find.text('Send'));
+    await _tap(tester, find.text('Include conversation'));
+    await _tap(tester, find.text('Send'));
+    await _tap(tester, find.text('Decline'));
+    expect(responses, [
+      (item.id, true, false),
+      (item.id, true, true),
+      (item.id, false, null),
+    ]);
+  });
+
+  testWidgets('feedback shows submission errors and enables retry',
+      (tester) async {
+    final item = feedback('pending', trace: false);
+    final first = Completer<void>();
+    final responses = <(String, bool, bool?)>[];
+    await _pumpCard(
+      tester,
+      T3TurnItemTile(
+        item: item,
+        onRespondFeedback: (id, {required send, includeConversation}) async {
+          responses.add((id, send, includeConversation));
+          if (responses.length == 1) await first.future;
+        },
+      ),
+    );
+    expect(find.text('Include conversation'), findsNothing);
+    await _tap(tester, find.text('Send'));
+    expect(tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+        isNull);
+    expect(
+        tester.widget<TextButton>(find.byType(TextButton)).onPressed, isNull);
+    first.completeError(StateError('Feedback service unavailable'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Feedback service unavailable'), findsOneWidget);
+    await _tap(tester, find.text('Send'));
+    expect(responses, List.filled(2, (item.id, true, null)));
+    expect(find.textContaining('Feedback service unavailable'), findsNothing);
+  });
+
+  testWidgets('terminal feedback shows its status without response controls',
+      (tester) async {
+    for (final (status, label) in [
+      ('sent', 'Sent'),
+      ('declined', 'Declined'),
+      ('cancelled', 'Cancelled'),
+    ]) {
+      await _pumpCard(tester, T3TurnItemTile(item: feedback(status)));
+      expect(find.widgetWithText(Chip, label), findsOneWidget);
+      expect(find.text('Send'), findsNothing);
+      expect(find.text('Decline'), findsNothing);
+      expect(find.byType(CheckboxListTile), findsNothing);
+    }
+  });
+
+  testWidgets(
+      'link card opens pending requests and shows linked and failed states',
+      (tester) async {
+    var opens = 0;
+    Future<void> pump(String status, Map<String, Object?> extra) => _pumpCard(
+          tester,
+          T3TurnItemTile(
+            item: _item('link_request', {
+              'reason': 'Access the remote workspace',
+              'linkStatus': status,
+              ...extra,
+            }),
+            onOpenWebUi: () => opens++,
+          ),
+        );
+    await pump('pending', {
+      'label': 'Link build environment',
+      'url': 'https://example.test/link',
+      'hint': 'Build machine',
+      'requestedAccess': 'workspace',
+    });
+    for (final label in [
+      'Link build environment',
+      'Access the remote workspace',
+      'https://example.test/link',
+      'Build machine',
+      'Requested access: workspace',
+    ]) {
+      expect(find.text(label), findsOneWidget);
+    }
+    expect(find.widgetWithText(Chip, 'Pending'), findsOneWidget);
+    await _tap(tester, find.text('Open in T3 Web UI'));
+    expect(opens, 1);
+
+    await pump('linked', {'linkedLabel': 'Build host'});
+    expect(find.text('Environment link request'), findsOneWidget);
+    expect(find.widgetWithText(Chip, 'Build host'), findsOneWidget);
+    expect(find.text('Open in T3 Web UI'), findsNothing);
+
+    await pump('failed', {'failure': 'Environment unavailable'});
+    expect(find.widgetWithText(Chip, 'Failed'), findsOneWidget);
+    final error = find.text('Environment unavailable');
+    expect(tester.widget<Text>(error).style?.color,
+        Theme.of(tester.element(error)).colorScheme.error);
+    expect(find.text('Open in T3 Web UI'), findsNothing);
+  });
+
+  testWidgets('handoff opens in Web UI and shows accepted and failure details',
+      (tester) async {
+    var opens = 0;
+    Future<void> pump(String status, Map<String, Object?> extra) => _pumpCard(
+          tester,
+          T3TurnItemTile(
+            item: _item('handoff_request', {
+              'handoffStatus': status,
+              ...extra,
+            }),
+            onOpenWebUi: () => opens++,
+          ),
+        );
+    await pump('pending', {
+      'title': 'Move the current thread',
+      'continuationPrompt': 'Continue reviewing the tests',
+    });
+    expect(find.text('Move the current thread'), findsOneWidget);
+    expect(_selectable('Continue reviewing the tests'), findsOneWidget);
+    expect(find.widgetWithText(Chip, 'Pending'), findsOneWidget);
+    await _tap(tester, find.text('Open in T3 Web UI'));
+    expect(opens, 1);
+
+    await pump('accepted', {'acceptedLabel': 'Desktop'});
+    expect(find.text('Thread handoff request'), findsOneWidget);
+    expect(find.widgetWithText(Chip, 'Desktop'), findsOneWidget);
+    expect(find.text('Open in T3 Web UI'), findsNothing);
+
+    await pump('cancelled', {'failure': 'Destination disconnected'});
+    expect(find.widgetWithText(Chip, 'Cancelled'), findsOneWidget);
+    final error = find.text('Destination disconnected');
+    expect(tester.widget<Text>(error).style?.color,
+        Theme.of(tester.element(error)).colorScheme.error);
+    expect(find.text('Open in T3 Web UI'), findsNothing);
+  });
+
+  testWidgets('thread creation, fork and subagent actions open their targets',
+      (tester) async {
+    final fork = _item('fork', {
+      'source': {'type': 'node'},
+      'targetThreadId': 'fork-target',
+    });
+    final created = _item('thread_created', {
+      'targetThreadId': 'created-target',
+      'targetProviderInstanceId': 'codex',
+      'targetModel': 'gpt-sol',
+    });
+    final subagent = _item('subagent', {
+      'subagentId': 'subagent-1',
+      'origin': 'app_owned',
+      'driver': 'codex',
+      'providerInstanceId': 'codex',
+      'childThreadId': 'subagent-target',
+      'prompt': 'Review the release notes',
+      'result': null,
+    });
+    final opened = <String>[];
+    Future<void> pump(T3TurnItem item) => _pumpCard(
+          tester,
+          T3TurnItemTile(item: item, onOpenThread: opened.add),
+        );
+
+    expect(T3TurnItemTile.groupedActivityLabel(fork), isNull);
+    expect(T3TurnItemTile.groupedActivityLabel(created), isNull);
+    await pump(fork);
+    expect(find.text('fork-target'), findsOneWidget);
+    expect(find.byIcon(Icons.call_split), findsOneWidget);
+    await _tap(tester, find.byTooltip('Open thread'));
+    await pump(created);
+    expect(find.text('created-target · gpt-sol'), findsOneWidget);
+    expect(find.byIcon(Icons.forum_outlined), findsOneWidget);
+    await _tap(tester, find.byTooltip('Open thread'));
+    await pump(subagent);
+    await _tap(tester, find.text('Subagent'));
+    expect(_selectable('Thread subagent-target'), findsOneWidget);
+    await _tap(tester, find.text('Open child thread'));
+    expect(opened, ['fork-target', 'created-target', 'subagent-target']);
+  });
+
+  testWidgets('completed plan can be implemented and retried after an error',
+      (tester) async {
+    final first = Completer<void>();
+    final calls = <(String, String)>[];
+    Future<void> implement(String threadId, String planId) async {
+      calls.add((threadId, planId));
+      if (calls.length == 1) await first.future;
+    }
+
+    await _pumpCard(
+      tester,
+      T3TurnItemTile(
+        item: _item('proposed_plan',
+            {...messages['proposed_plan']!, 'streaming': true}),
+        onImplementPlan: implement,
+      ),
+    );
+    expect(find.text('Implement plan'), findsNothing);
+    final item = _item('proposed_plan', messages['proposed_plan']!);
+    await _pumpCard(tester, T3TurnItemTile(item: item));
+    expect(find.text('Implement plan'), findsNothing);
+    await _pumpCard(
+      tester,
+      T3TurnItemTile(item: item, onImplementPlan: implement),
+    );
+    final button = find.text('Implement plan');
+    final control = find.byWidgetPredicate((widget) => widget is FilledButton);
+    await _tap(tester, button);
+    expect(tester.widget<FilledButton>(control).onPressed, isNull);
+    first.completeError(StateError('Plan dispatch unavailable'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Plan dispatch unavailable'), findsOneWidget);
+    await _tap(tester, button);
+    expect(calls, List.filled(2, ('thread-1', 'plan-1')));
+    expect(find.textContaining('Plan dispatch unavailable'), findsNothing);
+  });
+
+  testWidgets('live command output follows expansion and running state',
+      (tester) async {
+    var cancellations = 0;
+    final streams = <StreamController<T3CommandOutputFrame>>[];
+    Stream<T3CommandOutputFrame> subscribe(String threadId, String itemId) {
+      expect((threadId, itemId), ('thread-1', 'item-command_execution'));
+      final controller = StreamController<T3CommandOutputFrame>(
+        onCancel: () => cancellations++,
+      );
+      streams.add(controller);
+      return controller.stream;
+    }
+
+    Future<void> pump(String status) => _pumpCard(
+          tester,
+          T3TurnItemTile(
+            item: _item('command_execution', {
+              'status': status,
+              'input': 'echo hello',
+              'output': 'Saved output',
+            }),
+            subscribeCommandOutput: subscribe,
+          ),
+        );
+    Future<void> frame(String kind, String text,
+        {bool truncated = false}) async {
+      streams.last.add(T3CommandOutputFrame.fromJson({
+        'kind': kind,
+        'text': text,
+        'truncated': truncated,
+        'running': true,
+      }));
+      await tester.pump();
+    }
+
+    final header = find.text('Command execution');
+    await pump('completed');
+    await _tap(tester, header);
+    expect(streams, isEmpty);
+    expect(_selectable('Saved output'), findsOneWidget);
+    await _tap(tester, header);
+    await pump('running');
+    expect(streams, isEmpty);
+    await _tap(tester, header);
+    expect(streams, hasLength(1));
+
+    await frame('replace', 'Old live output');
+    await frame('replace', 'Live output', truncated: true);
+    await frame('append', '\nSecond line');
+    expect(_selectable('Live output\nSecond line'), findsOneWidget);
+    expect(_selectable('Old live output'), findsNothing);
+    expect(_selectable('Saved output'), findsNothing);
+    expect(find.text('[earlier output truncated]'), findsOneWidget);
+
+    await frame('replace', 'Fresh snapshot');
+    expect(find.text('[earlier output truncated]'), findsNothing);
+    streams.last.addError(StateError('Lost connection'));
+    await tester.pump();
+    expect(find.textContaining('Lost connection'), findsOneWidget);
+    await tester.tap(header);
+    expect(cancellations, 1);
+    await tester.pumpAndSettle();
+
+    await _tap(tester, header);
+    expect(streams, hasLength(2));
+    expect(find.textContaining('Lost connection'), findsNothing);
+    await pump('completed');
+    expect(cancellations, 2);
+    expect(streams, hasLength(2));
+
+    await pump('running');
+    expect(streams, hasLength(3));
+    await _pumpCard(tester, const SizedBox.shrink());
+    expect(cancellations, 3);
+    await pump('running');
+    expect(streams, hasLength(4));
+    await _pumpCard(tester, const SizedBox.shrink());
+    expect(cancellations, 4);
+    for (final stream in streams) {
+      unawaited(stream.close());
+    }
+    await tester.pump();
+  });
 
   testWidgets('T3 message bubbles align by speaker and copy the raw Markdown',
       (tester) async {
