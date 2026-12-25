@@ -343,6 +343,160 @@ void main() {
   });
 
   group('T3DownloadsSheet', () {
+    testWidgets('shows and opens the current location from the header', (
+      tester,
+    ) async {
+      final queue = DownloadQueue(
+        (_, __, ___) async => (name: '', uri: null),
+        onChanged: () {},
+      );
+      addTearDown(queue.dispose);
+      var opens = 0;
+      await _showSheet(
+        tester,
+        T3DownloadsSheet(
+          queue: queue,
+          onOpenDownload: (_) async {},
+          location: 'Downloads/RemoteT3/Work',
+          onOpenFolder: () async {
+            if (++opens == 2) throw StateError('File manager unavailable');
+          },
+          onChangeFolder: null,
+        ),
+      );
+
+      expect(find.text('Save to: Downloads/RemoteT3/Work'), findsOneWidget);
+      expect(find.text('Change'), findsNothing);
+      final open = find.byTooltip('Open downloads folder');
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      expect(opens, 1);
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      expect(opens, 2);
+      expect(find.textContaining('File manager unavailable'), findsOneWidget);
+    });
+
+    testWidgets('previews, validates and changes the download subfolder', (
+      tester,
+    ) async {
+      final queue = DownloadQueue(
+        (_, __, ___) async => (name: '', uri: null),
+        onChanged: () {},
+      );
+      addTearDown(queue.dispose);
+      final changes = <String>[];
+      await _showSheet(
+        tester,
+        T3DownloadsSheet(
+          queue: queue,
+          onOpenDownload: (_) async {},
+          location: 'Downloads/RemoteT3',
+          downloadFolder: 'RemoteT3',
+          onChangeFolder: (folder) async {
+            changes.add(folder);
+            if (folder == 'Unavailable') {
+              throw StateError('Storage is unavailable');
+            }
+          },
+        ),
+      );
+
+      await _tap(tester, 'Change');
+      final field = _field('Subfolder');
+      final save = find.widgetWithText(FilledButton, 'Save');
+      expect(tester.widget<TextFormField>(field).initialValue, 'RemoteT3');
+      expect(find.text('Downloads/RemoteT3'), findsOneWidget);
+
+      await tester.enterText(field, '../Work');
+      await tester.pumpAndSettle();
+      expect(find.text('Invalid download folder'), findsOneWidget);
+      expect(tester.widget<FilledButton>(save).onPressed, isNull);
+      expect(changes, isEmpty);
+
+      await tester.enterText(field, 'Unavailable');
+      await tester.pumpAndSettle();
+      await _tap(tester, 'Save');
+      expect(find.textContaining('Storage is unavailable'), findsOneWidget);
+      expect(find.text('Change download folder'), findsOneWidget);
+      expect(find.text('Save to: Downloads/RemoteT3'), findsOneWidget);
+
+      await tester.enterText(field, ' RemoteT3/Work ');
+      await tester.pumpAndSettle();
+      expect(find.text('Downloads/RemoteT3/Work'), findsOneWidget);
+      await _tap(tester, 'Save');
+      expect(changes, ['Unavailable', 'RemoteT3/Work']);
+      expect(find.text('Save to: Downloads/RemoteT3/Work'), findsOneWidget);
+
+      await _tap(tester, 'Change');
+      expect(tester.widget<TextFormField>(field).initialValue, 'RemoteT3/Work');
+      await tester.enterText(field, '');
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('Downloads'),
+        ),
+        findsOneWidget,
+      );
+      await _tap(tester, 'Cancel');
+      expect(find.text('Save to: Downloads/RemoteT3/Work'), findsOneWidget);
+      expect(changes, ['Unavailable', 'RemoteT3/Work']);
+
+      await _tap(tester, 'Change');
+      await tester.enterText(field, '');
+      await tester.pumpAndSettle();
+      await _tap(tester, 'Save');
+      expect(changes, ['Unavailable', 'RemoteT3/Work', '']);
+      expect(find.text('Save to: Downloads'), findsOneWidget);
+    });
+
+    testWidgets('uses native download storage for the default folder actions', (
+      tester,
+    ) async {
+      final previousFolder = PublicDownloadStorage.folder;
+      PublicDownloadStorage.configureFolder(
+        PublicDownloadStorage.defaultT3Folder,
+      );
+      addTearDown(() => PublicDownloadStorage.configureFolder(previousFolder));
+      final calls = <MethodCall>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(PublicDownloadStorage.channel, (
+        call,
+      ) async {
+        calls.add(call);
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          PublicDownloadStorage.channel,
+          null,
+        ),
+      );
+      final queue = DownloadQueue(
+        (_, __, ___) async => (name: '', uri: null),
+        onChanged: () {},
+      );
+      addTearDown(queue.dispose);
+      await _showSheet(
+        tester,
+        T3DownloadsSheet(queue: queue, onOpenDownload: (_) async {}),
+      );
+      expect(find.text('Save to: Downloads/RemoteT3'), findsOneWidget);
+      await _tap(tester, 'Change');
+      await tester.enterText(_field('Subfolder'), 'Builds');
+      await tester.pumpAndSettle();
+      await _tap(tester, 'Save');
+      expect(find.text('Save to: Downloads/Builds'), findsOneWidget);
+      await tester.tap(find.byTooltip('Open downloads folder'));
+      await tester.pumpAndSettle();
+      expect(calls.map((call) => call.method), ['setFolder', 'openFolder']);
+      expect(calls.map((call) => call.arguments), [
+        {'folder': 'Builds'},
+        {'folder': 'Builds'},
+      ]);
+    });
+
     testWidgets('tracks progress, cancels, retries, saves and opens a download',
         (tester) async {
       var attempts = 0;
@@ -356,10 +510,12 @@ void main() {
       }, onChanged: () {});
       addTearDown(queue.dispose);
       final opened = <DownloadEntry>[];
+      var openedFolders = 0;
       await _showSheet(
         tester,
         T3DownloadsSheet(
           queue: queue,
+          onOpenFolder: () async => openedFolders++,
           onOpenDownload: (entry) async {
             opened.add(entry);
             if (opened.length == 2) {
@@ -409,6 +565,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(within(find.widgetWithText(Chip, 'Cancelled')), findsOneWidget);
       expect(progressBar, findsNothing);
+      expect(within(find.text('Show folder')), findsNothing);
 
       await tester.tap(within(find.text('Retry')));
       await tester.pump();
@@ -425,6 +582,9 @@ void main() {
       expect(within(find.text('out (1).zip')), findsOneWidget);
       expect(within(find.widgetWithText(Chip, 'Completed')), findsOneWidget);
       expect(progressBar, findsNothing);
+      await tester.tap(within(find.text('Show folder')));
+      await tester.pumpAndSettle();
+      expect(openedFolders, 1);
       await _tap(tester, 'Open');
       expect(opened, [entry]);
       await _tap(tester, 'Open');
