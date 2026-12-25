@@ -3,7 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:android_ssh_codex/src/attachment_media.dart';
+import 'package:android_ssh_codex/src/attachments.dart';
 import 'package:android_ssh_codex/src/connection_keep_alive.dart';
+import 'package:android_ssh_codex/src/connection_network.dart';
 import 'package:android_ssh_codex/src/diagnostics.dart';
 import 'package:android_ssh_codex/src/ports/port_discovery.dart';
 import 'package:android_ssh_codex/src/ports/port_forward.dart';
@@ -15,15 +18,20 @@ import 'package:android_ssh_codex/src/t3/controller/t3_app_controller.dart';
 import 'package:android_ssh_codex/src/t3/model/t3_server_config.dart';
 import 'package:android_ssh_codex/src/t3/model/t3_thread_models.dart';
 import 'package:android_ssh_codex/src/t3/rpc/t3_rpc_errors.dart';
+import 'package:android_ssh_codex/src/t3/transport/t3_asset_loader.dart';
 import 'package:android_ssh_codex/src/t3/transport/t3_attachment_uploader.dart';
 import 'package:android_ssh_codex/src/t3/transport/t3_errors.dart';
 import 'package:android_ssh_codex/src/t3/transport/t3_http_auth_client.dart';
 import 'package:android_ssh_codex/src/transport/connection_setup.dart';
 import 'package:android_ssh_codex/src/transport/download_queue.dart';
 import 'package:android_ssh_codex/src/transport/file_download.dart';
+import 'package:android_ssh_codex/src/transport/resumable_download.dart';
 import 'package:android_ssh_codex/src/transport/ssh_connector.dart';
 import 'package:dartssh2/dartssh2.dart';
-import 'package:flutter/services.dart' show PlatformException;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, debugDefaultTargetPlatformOverride;
+import 'package:flutter/services.dart'
+    show MethodCall, MethodChannel, PlatformException, StandardMethodCodec;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
@@ -32,6 +40,955 @@ import '../state/t3_models_and_commands_test.dart'
 import '../state/t3_shell_reducer_test.dart' show appThread;
 
 void main() {
+  _ControllerTestBinding();
+
+  _test('foreground checks keep-alive and preserves a healthy session',
+      (h) async {
+    final c = h.controller;
+    await h.connect();
+    final socket = h.sockets.single;
+    c.enterBackground();
+    expect(c.isConnected, isTrue);
+    expect(socket.closeCalls, 0);
+
+    final probe = c.restoreForegroundConnection();
+    await pumpEventQueue(times: 1);
+    expect(h.keepAlive.verifications, 1);
+    expect(socket.payload('server.probe'), isEmpty);
+    socket.succeed('server.probe', value: {});
+    await probe;
+    expect(h.sshAttempts, 1);
+    expect(c.isConnected, isTrue);
+
+    final rejected = expectLater(
+        c.restoreForegroundConnection(), throwsA(isA<T3RpcException>()));
+    await pumpEventQueue(times: 1);
+    socket.fail('server.probe', _rejectedRequest);
+    await rejected;
+    expect(c.isConnected, isTrue);
+    expect(socket.closeCalls, 0);
+
+    await c.disconnect();
+    await c.restoreForegroundConnection();
+    expect(c.phase, T3ConnectionPhase.disconnected);
+    expect(h.sshAttempts, 1);
+    expect(h.events.where((tag) => tag == 'server.probe'), hasLength(2));
+  });
+
+  _test('a foreground probe timeout triggers a reconnect', (h) async {
+    await h.connect();
+    final c = h.controller;
+    // Expire the probe without waiting for five real seconds.
+    await runZoned(
+      c.restoreForegroundConnection,
+      zoneSpecification: ZoneSpecification(
+        createTimer: (self, parent, zone, delay, callback) =>
+            parent.createTimer(
+          zone,
+          delay == const Duration(seconds: 5) ? Duration.zero : delay,
+          callback,
+        ),
+      ),
+    );
+    expect(c.phase, T3ConnectionPhase.reconnecting);
+    expect(c.lastError?.stage, T3ConnectionStage.websocket);
+    expect(c.lastError?.rawError, isA<TimeoutException>());
+    expect(h.sockets.single.closeCalls, 1);
+    expect(h.delays, [const Duration(seconds: 1)]);
+    await h.fireRetry();
+    expect(c.isConnected, isTrue);
+    expect(h.sshAttempts, 2);
+  });
+
+  _test('background pauses a pending retry and foreground expedites it',
+      (h) async {
+    await h.connect();
+    await h.sockets.single.drop();
+    await pumpEventQueue(times: 1);
+    final c = h.controller;
+    expect(c.phase, T3ConnectionPhase.reconnecting);
+    expect(h.timers.single.isActive, isTrue);
+    c.enterBackground();
+    expect(h.timers.single.isActive, isFalse);
+    await h.fireRetry();
+    expect(h.sshAttempts, 1);
+    await c.restoreForegroundConnection();
+    expect(c.isConnected, isTrue);
+    expect(h.sshAttempts, 2);
+  });
+
+  _test('foreground checks an in-flight setup deadline', (h) async {
+    final tunnel = Completer<T3Tunnel>();
+    h.pendingTunnel = tunnel.future;
+    final connection = h.connect();
+    await pumpEventQueue(times: 1);
+    final c = h.controller;
+    expect(c.stage, T3ConnectionStage.tunnel);
+    c.enterBackground();
+    h.now = h.now.add(const Duration(seconds: 31));
+    await c.restoreForegroundConnection();
+    await connection;
+    expect(c.lastError?.stage, T3ConnectionStage.tunnel);
+    expect(c.lastError?.rawError, isA<TimeoutException>());
+    expect(h.sshAttempts, 1);
+    tunnel.complete(h.newTunnel());
+    await pumpEventQueue(times: 1);
+    expect(h.tunnelCloses, 1);
+  });
+
+  _test('Android network changes probe or expedite a reconnect while active',
+      (h) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(ConnectionNetwork.channel, (call) async {
+      expect(call.method, 'snapshot');
+      return {'networkPresent': false};
+    });
+    addTearDown(() =>
+        messenger.setMockMethodCallHandler(ConnectionNetwork.channel, null));
+
+    Future<void> switchNetwork(String name, {bool available = true}) async {
+      const codec = StandardMethodCodec();
+      await messenger.handlePlatformMessage(
+        ConnectionNetwork.channel.name,
+        codec.encodeMethodCall(MethodCall('networkChanged', {
+          'activeNetwork': name,
+          'networkPresent': available,
+        })),
+        null,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 525));
+    }
+
+    await h.connect();
+    final c = h.controller;
+    c.observeNetwork();
+    await pumpEventQueue(times: 1);
+    final socket = h.sockets.single;
+    await switchNetwork('lost', available: false);
+    expect(h.events, isNot(contains('server.probe')));
+    c.enterBackground();
+    await switchNetwork('wifi');
+    expect(h.events, isNot(contains('server.probe')));
+    final foreground = c.restoreForegroundConnection();
+    await pumpEventQueue(times: 1);
+    socket.succeed('server.probe', value: {});
+    await foreground;
+
+    await switchNetwork('mobile');
+    expect(h.events.where((tag) => tag == 'server.probe'), hasLength(2));
+    await socket.drop();
+    await pumpEventQueue(times: 1);
+    expect(c.phase, T3ConnectionPhase.reconnecting);
+    await switchNetwork('new-wifi');
+    expect(c.isConnected, isTrue);
+    expect(h.timers.single.isActive, isFalse);
+    expect(h.sshAttempts, 2);
+
+    await c.disconnect();
+    await switchNetwork('new-mobile');
+    expect(h.sshAttempts, 2);
+  });
+
+  _test('keeps separate drafts through thread switches and reconnects',
+      (h) async {
+    await h.connect();
+    final c = h.controller;
+    var changes = 0;
+    c.addListener(() => changes++);
+    c.setDraftTextForThread('thread-1', 'one');
+    c.setDraftTextForThread('thread-2', 'two');
+    expect(changes, 0);
+    await c.selectThread('thread-1');
+    await c.selectThread('thread-2');
+    await c.reconnectNow(onHostKey: (_) async => true);
+    expect(c.draftTextForThread('thread-1'), 'one');
+    expect(c.draftTextForThread('thread-2'), 'two');
+    c.setDraftTextForThread('thread-2', '');
+    expect(c.draftTextForThread('thread-2'), '');
+
+    final otherHost = HostProfile(
+      id: 'another-host',
+      label: 'Another host',
+      hostName: 'other.invalid',
+      user: 'me',
+      port: 22,
+    );
+    await c.connectHost(otherHost, onHostKey: (_) async => true);
+    expect(c.draftTextForThread('thread-1'), '');
+    c.setDraftTextForThread('thread-1', 'another draft');
+    await c.deleteProfile(otherHost.id);
+    expect(c.draftTextForThread('thread-1'), '');
+    await h.connect();
+    c.setDraftTextForThread('thread-1', 'back home');
+    await c.disconnect();
+    expect(c.draftTextForThread('thread-1'), '');
+  });
+
+  _test('streams, clears, and isolates failures in prompt suggestions',
+      (h) async {
+    const tag = 'orchestration.subscribePromptSuggestion';
+    const thread = 'orchestration.subscribeThread';
+    final events = <String>[];
+    await Diagnostics.relayWhile((event, _) => events.add(event), () async {
+      await h.connect();
+      final c = h.controller;
+      final socket = h.sockets.single;
+      await c.selectThread('thread-1');
+      final threadStream = socket.requestId(thread);
+      final suggestionStream = socket.requestId(tag);
+      expect(socket.payload(tag), {'threadId': 'thread-1'});
+      socket.chunk(thread, [_threadSnapshot('thread-1')]);
+      const suggestion = {'runId': 'run-1', 'text': 'Continue'};
+      socket.chunk(tag, [suggestion]);
+      await pumpEventQueue(times: 1);
+      expect(c.promptSuggestion?.runId, 'run-1');
+      expect(c.promptSuggestion?.text, 'Continue');
+      var changes = 0;
+      c.addListener(() => changes++);
+      socket.chunk(tag, [suggestion]);
+      await pumpEventQueue(times: 1);
+      expect(changes, 0);
+      socket.chunk(tag, [null]);
+      await pumpEventQueue(times: 1);
+      expect(c.promptSuggestion, isNull);
+      expect(changes, 1);
+      socket.chunk(tag, [suggestion]);
+      await pumpEventQueue(times: 1);
+      c.clearPromptSuggestion();
+      expect(c.promptSuggestion, isNull);
+
+      socket.chunk(tag, [suggestion]);
+      socket.fail(tag, _rejectedRequest);
+      await pumpEventQueue(times: 1);
+      expect(events, contains('t3.promptSuggestionFailed'));
+      expect(c.promptSuggestion, isNull);
+      expect(c.activeThreadError, isNull);
+      expect(c.isConnected, isTrue);
+      expect(socket.requestId(thread), threadStream);
+      socket.chunk(thread, [_turnUpdate]);
+      await pumpEventQueue(times: 1);
+      expect(c.activeThreadState.sequence, 12);
+
+      await c.selectThread('thread-2');
+      expect(socket.payload(tag), {'threadId': 'thread-2'});
+      expect(socket.requestId(tag), isNot(suggestionStream));
+      socket.chunk(tag, [suggestion]);
+      await pumpEventQueue(times: 1);
+      final replacement = socket.requestId(tag);
+      c.clearActiveThread();
+      expect(c.promptSuggestion, isNull);
+      expect(socket.sent,
+          contains(equals({'_tag': 'Interrupt', 'requestId': replacement})));
+      await c.selectThread('thread-3');
+      socket.chunk(tag, [suggestion]);
+      await pumpEventQueue(times: 1);
+      await c.disconnect();
+      expect(c.promptSuggestion, isNull);
+    });
+  });
+
+  _test('decodes live command output frames', (h) async {
+    const tag = 'orchestration.subscribeCommandOutput';
+    await h.connect();
+    final socket = h.sockets.single;
+    final frames = h.controller
+        .subscribeCommandOutput(threadId: 'thread-1', itemId: 'item-1')
+        .toList();
+    expect(socket.payload(tag), {'threadId': 'thread-1', 'itemId': 'item-1'});
+    socket.chunk(tag, [
+      {'kind': 'replace', 'text': 'first', 'truncated': true, 'running': true},
+      {'kind': 'append', 'text': 'next', 'truncated': false, 'running': false},
+    ]);
+    socket.succeed(tag);
+    expect(
+      (await frames).map(
+          (frame) => (frame.kind, frame.text, frame.truncated, frame.running)),
+      [('replace', 'first', true, true), ('append', 'next', false, false)],
+    );
+  });
+
+  _test(
+      'loads authenticated image bytes and invalidates the cache on disconnect',
+      (h) async {
+    const tag = 'assets.createUrl';
+    final http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => http.close(force: true));
+    h.httpBase = Uri.parse('http://127.0.0.1:${http.port}');
+    final requests = <(String, String?)>[];
+    http.listen((request) async {
+      requests.add((
+        request.uri.path,
+        request.headers.value(HttpHeaders.authorizationHeader),
+      ));
+      request.response.add([1, 2, 3]);
+      await request.response.close();
+    });
+    final c = h.controller;
+    Future<Uint8List> load() => c.loadAttachmentImageBytes(
+        attachmentId: 'a-1', fileName: 'a.png', mimeType: 'image/png');
+    const url = '/api/assets/a-1/a.png';
+    await h.connect();
+    final load1 = load();
+    await pumpEventQueue(times: 1);
+    expect(h.sockets.single.payload(tag), {
+      'resource': {
+        '_tag': 'attachment',
+        'attachmentId': 'a-1',
+        'fileName': 'a.png',
+        'mimeType': 'image/png',
+        'disposition': 'inline',
+      },
+    });
+    h.sockets.single.succeed(tag, value: {'relativeUrl': url});
+    expect(await load1, [1, 2, 3]);
+    expect(await load(), [1, 2, 3]);
+    expect(requests, [(url, 'Bearer token-1')]);
+
+    await c.disconnect();
+    await expectLater(load(), throwsStateError);
+    final cacheMiss = StateError('Asset URL required');
+    await expectLater(
+      h.assetLoader.loadAttachmentImage(
+        httpBaseUrl: h.httpBase,
+        accessToken: 'token-1',
+        attachmentId: 'a-1',
+        createAssetUrl: (_) async => throw cacheMiss,
+      ),
+      throwsA(isA<T3AssetLoadException>()
+          .having((error) => error.cause, 'cause', same(cacheMiss))),
+    );
+    await h.connect();
+    final load2 = load();
+    await pumpEventQueue(times: 1);
+    h.sockets.last.succeed(tag, value: {'relativeUrl': url});
+    expect(await load2, [1, 2, 3]);
+    expect(requests, [(url, 'Bearer token-1'), (url, 'Bearer token-1')]);
+  });
+
+  _test('sends auto, steer, queue, and source-plan dispatches', (h) async {
+    await h.connect();
+    final c = h.controller;
+    final socket = h.sockets.single;
+    final model = T3ModelSelection.fromJson(modelSelection);
+    Future<void> send({
+      String threadId = 'thread-1',
+      T3SendMode mode = T3SendMode.auto,
+      String? planThreadId,
+      String? planId,
+    }) =>
+        c.sendMessage(
+          threadId: threadId,
+          text: 'Message',
+          modelSelection: model,
+          sendMode: mode,
+          sourcePlanThreadId: planThreadId,
+          sourcePlanId: planId,
+        );
+    final cannotSteer = throwsA(isA<StateError>().having(
+        (error) => error.message, 'message', 'No active run to steer.'));
+    await expectLater(send(mode: T3SendMode.steer), cannotSteer);
+    await c.selectThread('thread-1');
+    socket.chunk('orchestration.subscribeThread', [
+      _threadSnapshot('thread-1', runStatus: 'queued'),
+    ]);
+    await pumpEventQueue(times: 1);
+    await expectLater(send(mode: T3SendMode.steer), cannotSteer);
+    socket
+        .chunk('orchestration.subscribeThread', [_threadSnapshot('thread-1')]);
+    await pumpEventQueue(times: 1);
+    await expectLater(
+        send(threadId: 'another-thread', mode: T3SendMode.steer), cannotSteer);
+    expect(socket.commands, isEmpty);
+
+    await send();
+    await send(mode: T3SendMode.steer);
+    await send(mode: T3SendMode.queue);
+    await send(planThreadId: 'planner', planId: 'plan-1');
+    expect(socket.commands.map((command) => command['dispatchMode']), [
+      {'type': 'start_immediately'},
+      {'type': 'steer_active', 'targetRunId': 'run-1'},
+      {'type': 'queue_after_active'},
+      {'type': 'start_immediately'},
+    ]);
+    expect(socket.commands[1]['deliveryIntent'], 'steer');
+    expect(socket.commands[2]['explicitQueue'], isTrue);
+    expect(socket.commands[3]['sourcePlanRef'],
+        {'threadId': 'planner', 'planId': 'plan-1'});
+  });
+
+  _test('answers and declines secret and feedback requests', (h) async {
+    const secrets = 'secrets.answerRequest';
+    const feedback = 'agentFeedback.answerRequest';
+    await h.connect();
+    final c = h.controller;
+    final socket = h.sockets.single;
+    await c.answerSecretRequestSingle(
+        threadId: 'thread-1', turnItemId: 'item-1', secret: ' sample ');
+    expect(socket.payload(secrets), {
+      'threadId': 'thread-1',
+      'turnItemId': 'item-1',
+      'answer': {'type': 'save', 'secret': ' sample '},
+    });
+    await c.answerSecretRequestFields(
+        threadId: 'thread-1', turnItemId: 'item-2', values: {'key': 'sample'});
+    expect(socket.payload(secrets), {
+      'threadId': 'thread-1',
+      'turnItemId': 'item-2',
+      'answer': {
+        'type': 'save',
+        'values': {'key': 'sample'},
+      },
+    });
+    await c.declineSecretRequest(threadId: 'thread-1', turnItemId: 'item-2');
+    expect(socket.payload(secrets)['answer'], {'type': 'decline'});
+    await expectLater(
+      c.answerSecretRequestSingle(
+          threadId: 'thread-1', turnItemId: 'item-1', secret: ''),
+      throwsArgumentError,
+    );
+    await c.answerFeedbackRequest(
+      threadId: 'thread-1',
+      turnItemId: 'feedback-1',
+      send: true,
+      includeConversation: true,
+    );
+    expect(socket.payload(feedback), {
+      'threadId': 'thread-1',
+      'turnItemId': 'feedback-1',
+      'answer': 'send',
+      'includeConversation': true,
+    });
+    await c.answerFeedbackRequest(
+      threadId: 'thread-1',
+      turnItemId: 'feedback-2',
+      send: false,
+      includeConversation: true,
+    );
+    expect(socket.payload(feedback), {
+      'threadId': 'thread-1',
+      'turnItemId': 'feedback-2',
+      'answer': 'decline',
+    });
+  });
+
+  _test('visits unread threads and dispatches thread lifecycle commands',
+      (h) async {
+    const shell = 'orchestration.subscribeShell';
+    const dispatch = 'orchestration.dispatchCommand';
+    final diagnostics = <String>[];
+    await Diagnostics.relayWhile((event, _) => diagnostics.add(event),
+        () async {
+      await h.connect();
+      final c = h.controller;
+      final socket = h.sockets.single;
+      socket.chunk(shell, [
+        {
+          'kind': 'snapshot',
+          'snapshot': {
+            'schemaVersion': 2,
+            'snapshotSequence': 2,
+            'projects': [],
+            'threads': [
+              {
+                ..._thread('thread-1'),
+                'latestVisibleMessage': {
+                  'id': 'message-1',
+                  'role': 'assistant',
+                  'text': 'Unread',
+                  'updatedAt': timestamp,
+                },
+              },
+            ],
+            'archivedThreads': [],
+          },
+        },
+      ]);
+      await pumpEventQueue(times: 1);
+      socket.holdCommands = true;
+      await c.selectThread('thread-1');
+      expect(socket.commands.single, {
+        'type': 'thread.visit',
+        'commandId': 'id-1',
+        'threadId': 'thread-1',
+        'visitedAt': h.now.toIso8601String(),
+        'opened': true,
+      });
+      socket.fail(dispatch, _rejectedRequest);
+      await pumpEventQueue(times: 1);
+      expect(diagnostics, contains('t3.visitThreadFailed'));
+      expect(c.activeThreadId, 'thread-1');
+      expect(c.isConnected, isTrue);
+      socket.holdCommands = false;
+
+      await c.markThreadVisited('thread-1', opened: false);
+      expect(socket.commands.last['opened'], isFalse);
+      await c.setThreadSettled('thread-1', settled: true);
+      await c.setThreadSettled('thread-1', settled: false);
+      await c.markThreadUnread('thread-1');
+      expect(socket.commands.map((command) => command['type']), [
+        'thread.visit',
+        'thread.visit',
+        'thread.settle',
+        'thread.unsettle',
+        'thread.mark-unread',
+      ]);
+      await c.rollbackCheckpoint(
+        threadId: 'thread-1',
+        scopeId: 'scope-1',
+        checkpointId: 'checkpoint-1',
+      );
+      expect(socket.commands.last, {
+        'type': 'checkpoint.rollback',
+        'commandId': 'id-6',
+        'threadId': 'thread-1',
+        'scopeId': 'scope-1',
+        'checkpointId': 'checkpoint-1',
+        'restoreFiles': true,
+      });
+      final fork = await c.forkThread('thread-1', title: 'Fork');
+      expect(socket.commands.last, {
+        'type': 'thread.fork',
+        'commandId': 'id-8',
+        'createdBy': 'user',
+        'creationSource': 'mobile',
+        'sourceThreadId': 'thread-1',
+        'targetThreadId': fork,
+        'sourcePoint': {'type': 'latest_stable'},
+        'title': 'Fork',
+        'createdAt': h.now.toIso8601String(),
+      });
+      expect(c.activeThreadId, fork);
+      expect(socket.payload('orchestration.subscribeThread')['threadId'], fork);
+      await c.deleteThread(fork);
+      expect(socket.commands.last,
+          {'type': 'thread.delete', 'commandId': 'id-9', 'threadId': fork});
+      expect(c.activeThreadId, isNull);
+    });
+  });
+
+  _test('strictly decodes the archive and filters unlisted threads', (h) async {
+    const tag = 'orchestration.getArchivedShellSnapshot';
+    await h.connect();
+    final c = h.controller;
+    final socket = h.sockets.single;
+    final load = c.loadArchivedThreads();
+    expect(socket.payload(tag), isEmpty);
+    socket.succeed(tag, value: {
+      'projects': [_project('project-1', 'Archived', archived: true)],
+      'threads': [
+        _thread('thread-1'),
+        {
+          ..._thread('thread-2'),
+          'lineage': {'relationshipToParent': 'subagent'}
+        },
+      ],
+    });
+    final archive = await load;
+    expect(archive.projects.single.id, 'project-1');
+    expect(archive.threads.single.id, 'thread-1');
+    final malformed =
+        expectLater(c.loadArchivedThreads(), throwsA(isA<T3SchemaException>()));
+    socket.succeed(tag, value: {
+      'projects': [],
+      'threads': [false]
+    });
+    await malformed;
+    expect(c.isConnected, isTrue);
+  });
+
+  _test('requests thread diffs through the latest ready checkpoint', (h) async {
+    const tag = 'orchestration.getFullThreadDiff';
+    await h.connect();
+    final c = h.controller;
+    final socket = h.sockets.single;
+    await c.selectThread('thread-1');
+    final snapshot = _threadSnapshot('thread-1');
+    final projection = snapshot['projection']! as Map<String, Object?>;
+    projection['checkpoints'] = [
+      for (final (ordinal, status) in [
+        (1, 'ready'),
+        (4, 'ready'),
+        (7, 'stale')
+      ])
+        {
+          'id': 'checkpoint-$ordinal',
+          'threadId': 'thread-1',
+          'scopeId': 'scope-1',
+          'ordinalWithinScope': ordinal,
+          'status': status,
+          'files': [],
+          'capturedAt': timestamp,
+        },
+    ];
+    socket.chunk('orchestration.subscribeThread', [snapshot]);
+    await pumpEventQueue(times: 1);
+    for (final (id, count, ignore) in [
+      ('thread-1', 4, true),
+      ('other', 0, false)
+    ]) {
+      final diff = c.loadThreadDiff(id, ignoreWhitespace: ignore);
+      expect(socket.payload(tag), {
+        'threadId': id,
+        'toTurnCount': count,
+        'ignoreWhitespace': ignore,
+      });
+      socket.succeed(tag, value: {
+        'threadId': id,
+        'fromTurnCount': 0,
+        'toTurnCount': count,
+        'diff': '+line',
+      });
+      final result = await diff;
+      expect(result.threadId, id);
+      expect(result.toTurnCount, count);
+      expect(result.diff, '+line');
+    }
+  });
+
+  _test('creates, updates, and deletes projects with shell preconditions',
+      (h) async {
+    const create = 'projects.createNew';
+    const mutate = 'projects.mutate';
+    await h.connect();
+    final c = h.controller;
+    final socket = h.sockets.single;
+    await expectLater(c.createNewProject(' '), throwsArgumentError);
+    final created = c.createNewProject(' Project ');
+    expect(socket.payload(create), {'name': 'Project'});
+    socket.succeed(create, value: {'projectId': 'new-project'});
+    expect(await created, 'new-project');
+    final custom = await c.createProject(
+        title: 'Custom',
+        workspaceRoot: '/work',
+        createWorkspaceRootIfMissing: true);
+    expect(socket.payload(mutate), {
+      'type': 'project.create',
+      'commandId': 'id-2',
+      'projectId': custom,
+      'title': 'Custom',
+      'workspaceRoot': '/work',
+      'createWorkspaceRootIfMissing': true,
+    });
+    await c.updateProject(custom,
+        title: 'Renamed', pinned: true, archived: false);
+    expect(socket.payload(mutate), {
+      'type': 'project.update',
+      'commandId': 'id-3',
+      'projectId': custom,
+      'title': 'Renamed',
+      'pinned': true,
+      'archived': false,
+    });
+    socket.chunk('orchestration.subscribeShell', [
+      _shellSnapshot,
+      {
+        'kind': 'thread.updated',
+        'sequence': 9,
+        'location': 'archive',
+        'thread': {..._thread('older-thread'), 'archivedAt': timestamp},
+      },
+    ]);
+    await pumpEventQueue(times: 1);
+    await c.deleteProject('project-1');
+    expect(socket.payload(mutate), {
+      'type': 'project.delete',
+      'commandId': 'id-4',
+      'projectId': 'project-1',
+      'force': false,
+      'snapshotSequence': 9,
+    });
+    await c.deleteProject('project-1', force: true);
+    expect(socket.payload(mutate), {
+      'type': 'project.delete',
+      'commandId': 'id-5',
+      'projectId': 'project-1',
+      'force': true,
+      'snapshotSequence': 9,
+      'expectedThreadIds': [
+        'thread-1',
+        'recent-thread',
+        'pinned-thread',
+        'older-thread'
+      ],
+    });
+  });
+
+  _test('refreshes the shell through a full snapshot and reports failures',
+      (h) async {
+    const shell = 'orchestration.subscribeShell';
+    const thread = 'orchestration.subscribeThread';
+    await h.connect();
+    final c = h.controller;
+    final socket = h.sockets.single;
+    socket.chunk(shell, [_shellSnapshot]);
+    await pumpEventQueue(times: 1);
+    await c.selectThread('thread-1');
+    final oldShell = socket.requestId(shell);
+    final oldThread = socket.requestId(thread);
+    var finished = false;
+    final refresh = c.refreshShell().then((_) => finished = true);
+    final concurrent = c.refreshShell();
+    await pumpEventQueue(times: 1);
+    expect(socket.requestId(shell), isNot(oldShell));
+    expect(socket.payload(shell), isNot(contains('afterSequence')));
+    expect(socket.sent,
+        contains(equals({'_tag': 'Interrupt', 'requestId': oldShell})));
+    expect(c.isRefreshingShell, isTrue);
+    expect(c.shellState.snapshotSequence, 8);
+    socket.chunk(shell, [_shellEnrichment]);
+    await pumpEventQueue(times: 1);
+    expect(finished, isFalse);
+    socket.chunk(shell, [_shellSnapshot]);
+    await refresh;
+    await concurrent;
+    expect(c.isShellStale, isFalse);
+    expect(socket.requestId(thread), oldThread);
+    final failed =
+        expectLater(c.refreshShell(), throwsA(isA<T3RpcException>()));
+    await pumpEventQueue(times: 1);
+    socket.fail(shell, _rejectedRequest);
+    await failed;
+    expect(c.isRefreshingShell, isFalse);
+    expect(c.isShellStale, isTrue);
+    expect(c.isConnected, isTrue);
+
+    final interrupted = expectLater(c.refreshShell(), throwsStateError);
+    await pumpEventQueue(times: 1);
+    await c.disconnect();
+    await interrupted;
+  });
+
+  _test('persists custom and root download locations and rejects invalid paths',
+      (h) async {
+    final folders = <String>[];
+    final c =
+        T3AppController(store: h.store, onDownloadFolderChanged: folders.add);
+    addTearDown(c.dispose);
+    await h.store.writeWorkspace({'otherPreference': 'keep'});
+    await c.initialize();
+    expect(c.downloadFolder, 'RemoteT3');
+    expect(c.downloadLocation, 'Downloads/RemoteT3');
+    await c.setDownloadFolder('  Projects/Reports  ');
+    expect(c.downloadLocation, 'Downloads/Projects/Reports');
+    expect(folders.last, 'Projects/Reports');
+    expect(
+        await h.store.readWorkspace(), containsPair('otherPreference', 'keep'));
+    expect(await h.store.readWorkspace(),
+        containsPair('downloadFolder', 'Projects/Reports'));
+
+    final restored =
+        T3AppController(store: h.store, onDownloadFolderChanged: folders.add);
+    addTearDown(restored.dispose);
+    await restored.initialize();
+    expect(restored.downloadFolder, 'Projects/Reports');
+    expect(folders.last, 'Projects/Reports');
+    for (final folder in [
+      '.',
+      '..',
+      'x/../y',
+      'x:/y',
+      '/leading',
+      'trailing/',
+      'double//slash',
+      r'back\slash',
+      'control\u0001character',
+      'x' * 81,
+    ]) {
+      await expectLater(
+          restored.setDownloadFolder(folder), throwsArgumentError);
+    }
+    expect(restored.downloadFolder, 'Projects/Reports');
+    await restored.setDownloadFolder(' ');
+    expect(restored.downloadLocation, 'Downloads');
+    expect(folders.last, '');
+    expect(await h.store.readWorkspace(), containsPair('downloadFolder', ''));
+  });
+
+  _test(
+      'previews remote documents, videos, and visualizations in Android staging',
+      (h) async {
+    final cache = await _mockDownloadStaging();
+    final nativeCalls = <String>[];
+    final progress = <DownloadProgress>[];
+    final transfers = <(String, String, int)>[];
+    h.receiveRemoteFile = ({
+      required profile,
+      required secret,
+      required targetKey,
+      required jumpKey,
+      required path,
+      required destination,
+      required purpose,
+      required maxBytes,
+      required cancellation,
+      onProgress,
+    }) async {
+      transfers.add((path, purpose, maxBytes));
+      expect(profile.id, h.profile.id);
+      await File(destination).writeAsBytes([1, 2, 3]);
+      onProgress?.call(const DownloadProgress(3, 3));
+      return 0;
+    };
+    const previews = MethodChannel('android_ssh_codex/previews');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    Future<bool> openNative(MethodCall call) async {
+      nativeCalls.add(call.method);
+      final file = File(call.arguments['path'] as String);
+      expect(file.parent.path, startsWith('${cache.path}/codex-download-'));
+      expect(await file.readAsBytes(), [1, 2, 3]);
+      expect(call.arguments['name'],
+          call.method == 'playVideo' ? 'movie.mp4' : 'report #1.html');
+      return true;
+    }
+
+    for (final channel in [Attachments.channel, previews]) {
+      messenger.setMockMethodCallHandler(channel, openNative);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    }
+    await h.connect();
+    final c = h.controller;
+    expect(
+        await c.previewVideo('movie.mp4',
+            cwd: '/work',
+            onProgress: progress.add,
+            onReady: () => nativeCalls.add('ready')),
+        isTrue);
+    expect(
+        await c.previewVisualization('report #1.html',
+            cwd: '/work', onReady: () => nativeCalls.add('ready')),
+        isTrue);
+    expect(
+        await c.previewDocument('sandbox:/work/file.pdf',
+            open: (file, name, kind) async {
+          expect(name, 'file.pdf');
+          expect(kind, DocumentPreviewKind.pdf);
+          expect(await file.readAsBytes(), [1, 2, 3]);
+          return false;
+        }),
+        isFalse);
+    expect(nativeCalls, ['ready', 'playVideo', 'ready', 'openVisualization']);
+    expect(progress.single.received, 3);
+    expect(transfers, [
+      ('/work/movie.mp4', 'video-preview', maxDownloadBytes),
+      ('/work/report #1.html', 'html-preview', 8 * 1024 * 1024),
+      ('/work/file.pdf', 'document-preview', DocumentPreviewKind.pdf.maxBytes),
+    ]);
+    expect(await cache.list().toList(), isEmpty);
+    await expectLater(
+      c.previewDocument('/work/archive.zip',
+          open: (file, name, kind) async => true),
+      throwsStateError,
+    );
+  });
+
+  _test(
+      'cancels active previews and removes staged files on cancel and disconnect',
+      (h) async {
+    final cache = await _mockDownloadStaging();
+    await h.connect();
+    final c = h.controller;
+    for (final cancel in [
+      () async => c.cancelPreview(),
+      c.disconnect,
+    ]) {
+      final started = Completer<void>();
+      h.receiveRemoteFile = ({
+        required profile,
+        required secret,
+        required targetKey,
+        required jumpKey,
+        required path,
+        required destination,
+        required purpose,
+        required maxBytes,
+        required cancellation,
+        onProgress,
+      }) async {
+        await File(destination).writeAsBytes([1]);
+        final stopped = Completer<void>();
+        final detach = cancellation.onCancel(stopped.complete);
+        started.complete();
+        try {
+          await stopped.future;
+          cancellation.check();
+          return 0;
+        } finally {
+          detach();
+        }
+      };
+      final preview = expectLater(
+          c.previewVideo('/work/movie.mp4'), throwsA(isA<DownloadCancelled>()));
+      await started.future;
+      await expectLater(c.previewVideo('/work/another.mp4'), throwsStateError);
+      await cancel();
+      await preview;
+      expect(await cache.list().toList(), isEmpty);
+    }
+  });
+
+  test('queued downloads publish from Android-compatible staging', () async {
+    final cache = await _mockDownloadStaging();
+    final h = _Harness(useDefaultDownloadWorker: true);
+    final c = h.controller;
+    addTearDown(() async {
+      await c.disconnect();
+      c.dispose();
+    });
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(Attachments.channel, (call) async {
+      expect(call.method, 'authorizeDownloads');
+      return true;
+    });
+    addTearDown(
+        () => messenger.setMockMethodCallHandler(Attachments.channel, null));
+    messenger.setMockMethodCallHandler(PublicDownloadStorage.channel,
+        (call) async {
+      if (call.method == 'stagingDirectory') return cache.path;
+      expect(call.method, 'publish');
+      expect(call.arguments['name'], 'report.txt');
+      final file = File(call.arguments['path'] as String);
+      expect(file.parent.path, startsWith('${cache.path}/codex-download-'));
+      expect(await file.readAsString(), 'report');
+      return {'name': 'report.txt', 'uri': 'content://downloads/report'};
+    });
+    h.receiveRemoteFile = ({
+      required profile,
+      required secret,
+      required targetKey,
+      required jumpKey,
+      required path,
+      required destination,
+      required purpose,
+      required maxBytes,
+      required cancellation,
+      onProgress,
+    }) async {
+      expect(path, '/work/report.txt');
+      expect(purpose, 'download');
+      await File(destination).writeAsString('report');
+      return 0;
+    };
+    await c.saveProfile(h.profile, const HostSecret(password: ''));
+    await h.connect();
+    final finished = Completer<DownloadEntry>();
+    c.downloadQueue.addListener(() {
+      final entry = c.downloadQueue.entries.firstOrNull;
+      if (entry != null && !entry.active && !finished.isCompleted) {
+        finished.complete(entry);
+      }
+    });
+    await c.enqueueRemoteFileDownload('/work/report.txt');
+    final entry = await finished.future;
+    expect(entry.state, DownloadState.completed);
+    expect(entry.uri, 'content://downloads/report');
+    expect(await cache.list().toList(), isEmpty);
+  });
+
   _test('dispatches queue commands and propagates a rejected action',
       (h) async {
     final controller = h.controller;
@@ -1469,6 +2426,28 @@ void main() {
   });
 }
 
+final class _ControllerTestBinding extends AutomatedTestWidgetsFlutterBinding {
+  @override
+  bool get overrideHttpClient => false;
+}
+
+Future<Directory> _mockDownloadStaging() async {
+  debugDefaultTargetPlatformOverride = TargetPlatform.android;
+  addTearDown(() => debugDefaultTargetPlatformOverride = null);
+  final cache = await Directory.systemTemp.createTemp('t3-preview-test-');
+  addTearDown(() => cache.delete(recursive: true));
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(PublicDownloadStorage.channel,
+      (call) async {
+    expect(call.method, 'stagingDirectory');
+    return cache.path;
+  });
+  addTearDown(() =>
+      messenger.setMockMethodCallHandler(PublicDownloadStorage.channel, null));
+  return cache;
+}
+
 void _test(String name, Future<void> Function(_Harness) body) {
   test(name, () async {
     final h = _Harness();
@@ -1483,6 +2462,7 @@ void _test(String name, Future<void> Function(_Harness) body) {
 
 const _mintAttachment = 'attachments.createUploadUrl';
 const _deleteAttachment = 'attachments.delete';
+const _rejectedRequest = {'_tag': 'UnsupportedRequest', 'message': 'Rejected'};
 const _uploadedReport = T3UploadedAttachment(
     id: 'a-1',
     type: 'file',
@@ -1534,10 +2514,11 @@ final class _WorkspaceStorage implements SecureKeyValueStore {
 }
 
 final class _Harness {
-  _Harness() {
+  _Harness({bool useDefaultDownloadWorker = false}) {
     controller = T3AppController(
       store: store,
       keepAlive: keepAlive,
+      assetLoader: assetLoader,
       idGenerator: () => 'id-${++ids}',
       clock: () => now,
       sshConnect: _connect,
@@ -1546,8 +2527,34 @@ final class _Harness {
         discoverySsh = ssh;
         return discoveryResult!;
       },
-      downloadWorker: (entry, cancellation, progress) =>
-          runDownload(entry, cancellation, progress),
+      downloadWorker: useDefaultDownloadWorker
+          ? null
+          : (entry, cancellation, progress) =>
+              runDownload(entry, cancellation, progress),
+      remoteFileReceiveFn: ({
+        required profile,
+        required secret,
+        required targetKey,
+        required jumpKey,
+        required path,
+        required destination,
+        required purpose,
+        required maxBytes,
+        required cancellation,
+        onProgress,
+      }) =>
+          receiveRemoteFile(
+        profile: profile,
+        secret: secret,
+        targetKey: targetKey,
+        jumpKey: jumpKey,
+        path: path,
+        destination: destination,
+        purpose: purpose,
+        maxBytes: maxBytes,
+        cancellation: cancellation,
+        onProgress: onProgress,
+      ),
       openDownloadFn: (entry) async {
         if (openDownloadError case final error?) throw error;
         openedDownloads.add(entry);
@@ -1580,13 +2587,14 @@ final class _Harness {
     user: 'me',
     port: 22,
   );
-  final now = DateTime.parse(timestamp);
+  DateTime now = DateTime.parse(timestamp);
   Uri httpBase = Uri.parse('http://127.0.0.1:32000');
   final storage = _WorkspaceStorage();
   late final store = SecureProfileStore(storage);
   SshConnection? discoverySsh;
   Future<List<ListeningPort>>? discoveryResult;
   late DownloadWorker runDownload;
+  late T3RemoteFileReceiveFn receiveRemoteFile;
   final openedDownloads = <DownloadEntry>[];
   Object? openDownloadError;
   final events = <String>[];
@@ -1602,6 +2610,7 @@ final class _Harness {
 
   final historyRequests = <(String, String, String?)>[];
   late final keepAlive = _KeepAlive(events);
+  final assetLoader = T3AssetLoader();
   late final T3AppController controller;
   late Uri wsUri;
   Future<T3Tunnel>? pendingTunnel;
@@ -1743,6 +2752,7 @@ final class _KeepAlive extends ConnectionKeepAlive {
   _KeepAlive(this.events);
   final List<String> events;
   Object? enableError;
+  int verifications = 0;
 
   @override
   bool isEnabled = false;
@@ -1754,6 +2764,7 @@ final class _KeepAlive extends ConnectionKeepAlive {
     bool downloadActive = false,
   }) async {
     events.add('keepAlive:$enabled');
+    if (verifyNative) verifications++;
     final error = enableError;
     if (enabled && error != null) throw error;
     isEnabled = enabled;
@@ -1861,7 +2872,7 @@ final class _Socket extends Fake implements WebSocketChannel {
   void receive(Object? frame) => _incoming.add(jsonEncode(frame));
   Future<void> drop() => _incoming.close();
 
-  void chunk(String tag, List<Map<String, Object?>> items) => receive({
+  void chunk(String tag, List<Object?> items) => receive({
         '_tag': 'Chunk',
         'requestId': requestId(tag),
         'values': items,
@@ -1908,6 +2919,10 @@ final class _Sink extends Fake implements WebSocketSink {
           'sequence': 13
         },
       'orchestration.forceStopThread' => {'stopped': true},
+      'secrets.answerRequest' ||
+      'agentFeedback.answerRequest' ||
+      'projects.mutate' =>
+        <String, Object?>{},
       _ => null,
     };
     if (result != null) {
@@ -2006,7 +3021,9 @@ const _shellBufferOverflow = <String, Object?>{
   },
 };
 
-Map<String, Object?> _threadSnapshot(String id) => {
+Map<String, Object?> _threadSnapshot(String id,
+        {String runStatus = 'running'}) =>
+    {
       'kind': 'snapshot',
       'snapshotSequence': 11,
       'hasMoreHistory': true,
@@ -2020,7 +3037,7 @@ Map<String, Object?> _threadSnapshot(String id) => {
             'ordinal': 1,
             'providerInstanceId': 'codex',
             'modelSelection': modelSelection,
-            'status': 'running',
+            'status': runStatus,
             'requestedAt': timestamp,
             'startedAt': timestamp,
             'completedAt': null,
