@@ -149,7 +149,11 @@ void main() {
     addTearDown(() =>
         messenger.setMockMethodCallHandler(ConnectionNetwork.channel, null));
 
-    Future<void> switchNetwork(String name, {bool available = true}) async {
+    Future<void> switchNetwork(
+      String name, {
+      bool available = true,
+      bool Function()? until,
+    }) async {
       const codec = StandardMethodCodec();
       await messenger.handlePlatformMessage(
         ConnectionNetwork.channel.name,
@@ -159,7 +163,21 @@ void main() {
         })),
         null,
       );
-      await Future<void>.delayed(const Duration(milliseconds: 525));
+      if (until == null) {
+        await Future<void>.delayed(const Duration(milliseconds: 600));
+        await pumpEventQueue(times: 20);
+        return;
+      }
+
+      const timeout = Duration(seconds: 3);
+      final elapsed = Stopwatch()..start();
+      while (!until()) {
+        if (elapsed.elapsed >= timeout) {
+          throw TimeoutException(
+              'Timed out waiting for network $name', timeout);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
     }
 
     await h.connect();
@@ -177,12 +195,15 @@ void main() {
     socket.succeed('server.probe', value: {});
     await foreground;
 
-    await switchNetwork('mobile');
+    await switchNetwork(
+      'mobile',
+      until: () => h.events.where((tag) => tag == 'server.probe').length == 2,
+    );
     expect(h.events.where((tag) => tag == 'server.probe'), hasLength(2));
     await socket.drop();
     await pumpEventQueue(times: 1);
     expect(c.phase, T3ConnectionPhase.reconnecting);
-    await switchNetwork('new-wifi');
+    await switchNetwork('new-wifi', until: () => c.isConnected);
     expect(c.isConnected, isTrue);
     expect(h.timers.single.isActive, isFalse);
     expect(h.sshAttempts, 2);
