@@ -236,6 +236,13 @@ class T3TurnItemTile extends StatelessWidget {
           title: Text(item.title ?? 'Run interruption'),
           subtitle: SelectableText(message),
         ),
+      T3SecretRequestItem() ||
+      T3LinkRequestItem() ||
+      T3FeedbackRequestItem() ||
+      T3HandoffRequestItem() ||
+      T3ForkItem() ||
+      T3ThreadCreatedItem() =>
+        const SizedBox.shrink(),
       T3UnknownTurnItem(:final rawType) => ListTile(
           leading: const Icon(Icons.extension_outlined),
           title: Text(item.title ?? 'Unsupported turn item'),

@@ -106,6 +106,26 @@ Map<String, Object?> _run(String id, int ordinal, String status) => {
       'contextHandoffId': null,
     };
 
+Map<String, Object?> _checkpoint(
+  String id,
+  int ordinal, {
+  String status = 'ready',
+}) =>
+    {
+      'id': id,
+      'threadId': 'thread-1',
+      'scopeId': 'scope-1',
+      'runId': 'run-1',
+      'ordinalWithinScope': ordinal,
+      'appRunOrdinal': 1,
+      'status': status,
+      'files': [
+        {'path': 'notes.txt'},
+        {'path': 'README.md'},
+      ],
+      'capturedAt': timestamp,
+    };
+
 const _request = <String, Object?>{
   'id': 'approval-1',
   'nodeId': 'node-1',
@@ -141,6 +161,168 @@ const _subagent = <String, Object?>{
 };
 
 void main() {
+  test(
+    'snapshots decode checkpoints and accept legacy absent or null lists',
+    () {
+      final raw = _snapshot();
+      final projection = raw['projection']! as Map<String, Object?>;
+      final legacy = {...projection}..remove('checkpoints');
+      for (final json in [
+        legacy,
+        {...legacy, 'checkpoints': null},
+      ]) {
+        final decoded = T3ThreadProjection.fromJson(json);
+        expect(decoded.checkpoints, isEmpty);
+        expect(decoded.latestReadyCheckpointTurnCount, 0);
+      }
+
+      final decoded = T3ThreadProjection.fromJson({
+        ...projection,
+        'checkpoints': [
+          _checkpoint('latest', 4),
+          _checkpoint('stale', 9, status: 'stale'),
+          {..._checkpoint('initial', 0), 'runId': null, 'appRunOrdinal': null},
+        ],
+      });
+      expect(decoded.checkpoints.map((row) => row.id), [
+        'latest',
+        'stale',
+        'initial',
+      ]);
+      expect(decoded.latestReadyCheckpointTurnCount, 4);
+      final checkpoint = decoded.checkpoints.first;
+      expect(checkpoint.threadId, 'thread-1');
+      expect(checkpoint.scopeId, 'scope-1');
+      expect(checkpoint.runId, 'run-1');
+      expect(checkpoint.ordinalWithinScope, 4);
+      expect(checkpoint.appRunOrdinal, 1);
+      expect(checkpoint.status, 'ready');
+      expect(checkpoint.fileCount, 2);
+      expect(checkpoint.capturedAt, DateTime.parse(timestamp));
+      expect(decoded.checkpoints.last.runId, isNull);
+      expect(decoded.checkpoints.last.appRunOrdinal, isNull);
+      expect(() => decoded.checkpoints.clear(), throwsUnsupportedError);
+      final replacement = decoded.copyWith(
+        checkpoints: [decoded.checkpoints[1]],
+      );
+      expect(replacement.latestReadyCheckpointTurnCount, 0);
+      expect(() => replacement.checkpoints.clear(), throwsUnsupportedError);
+      expect(T3ThreadProjection(thread: decoded.thread).checkpoints, isEmpty);
+
+      for (final invalid in [
+        false,
+        [null],
+        [<String, Object?>{}],
+      ]) {
+        expect(
+          () => T3ThreadProjection.fromJson({
+            ...projection,
+            'checkpoints': invalid,
+          }),
+          throwsA(isA<T3SchemaException>()),
+        );
+      }
+    },
+  );
+
+  test('checkpoint events insert and replace captures by ID', () {
+    final snapshot = T3ThreadReducer.apply(
+      const T3ThreadStreamState(),
+      _snapshot(),
+    );
+    final synchronized = T3ThreadReducer.apply(snapshot, {
+      'kind': 'synchronized',
+    });
+    final first = T3ThreadReducer.apply(
+      synchronized,
+      _event(6, 'checkpoint.captured', _checkpoint('capture-1', 2)),
+    );
+    final second = T3ThreadReducer.apply(
+      first,
+      _event(7, 'checkpoint.captured', _checkpoint('capture-2', 3)),
+    );
+    final recaptured = T3ThreadReducer.apply(
+      second,
+      _event(
+        8,
+        'checkpoint.captured',
+        _checkpoint('capture-2', 3, status: 'error'),
+      ),
+    );
+
+    expect(first.projection!.latestReadyCheckpointTurnCount, 2);
+    expect(second.projection!.latestReadyCheckpointTurnCount, 3);
+    expect(recaptured.projection!.latestReadyCheckpointTurnCount, 2);
+    expect(recaptured.projection!.checkpoints.map((row) => row.id), [
+      'capture-1',
+      'capture-2',
+    ]);
+    expect(recaptured.projection!.checkpoints.last.status, 'error');
+    expect(recaptured.sequence, 8);
+    expect(recaptured.isSynchronized, isTrue);
+    expect(recaptured.hasMoreHistory, isTrue);
+    expect(recaptured.historyCursor, 'page-1');
+    expect(
+      T3ThreadReducer.apply(
+        recaptured,
+        _event(7, 'checkpoint.captured', _checkpoint('capture-2', 3)),
+      ),
+      same(recaptured),
+    );
+  });
+
+  test('rejects malformed and mismatched checkpoint captures', () {
+    final snapshot = T3ThreadReducer.apply(
+      const T3ThreadStreamState(),
+      _snapshot(),
+    );
+    final checkpoint = _checkpoint('capture-1', 0);
+    const badValues = {
+      'id': '',
+      'threadId': ' ',
+      'scopeId': '',
+      'runId': 123,
+      'ordinalWithinScope': -1,
+      'appRunOrdinal': 0,
+      'status': 'pending',
+      'files': {},
+      'capturedAt': '2026-12-02T07:45:00',
+    };
+    for (final MapEntry(:key, :value) in badValues.entries) {
+      expect(
+        () => T3ThreadReducer.apply(
+          snapshot,
+          _event(6, 'checkpoint.captured', {...checkpoint, key: value}),
+        ),
+        throwsA(
+          isA<T3SchemaException>().having(
+            (error) => error.path,
+            'path',
+            'Checkpoint.$key',
+          ),
+        ),
+      );
+    }
+    expect(
+      () => T3ThreadReducer.apply(
+        snapshot,
+        _event(6, 'checkpoint.captured', {
+          ...checkpoint,
+          'threadId': 'thread-2',
+        }),
+      ),
+      throwsA(
+        isA<T3SchemaException>().having(
+          (error) => error.path,
+          'path',
+          'ThreadStreamItem.event.payload.threadId',
+        ),
+      ),
+    );
+    expect(snapshot.projection!.checkpoints, isEmpty);
+    expect(snapshot.sequence, 5);
+  });
+
   test('replays desktop import history with a subagent and tool calls', () {
     const threadId = 'import:codex:fixture';
     final subagent = {

@@ -4,6 +4,8 @@ import 't3_turn_item.dart';
 
 enum T3RuntimeRequestStatus { pending, resolved, expired, cancelled }
 
+enum T3SendMode { auto, steer, queue }
+
 enum T3ApprovalDecision {
   accept,
   acceptForSession,
@@ -133,6 +135,107 @@ final class T3Run {
   final DateTime? completedAt;
 }
 
+final class T3Checkpoint {
+  T3Checkpoint._(T3Wire wire)
+      : id = wire.id('id'),
+        threadId = wire.id('threadId'),
+        scopeId = wire.id('scopeId'),
+        runId = wire.nullable<String>('runId', optional: true),
+        ordinalWithinScope = wire.integer('ordinalWithinScope'),
+        appRunOrdinal = wire.json['appRunOrdinal'] == null
+            ? null
+            : wire.integer('appRunOrdinal', minimum: 1),
+        status = wire.literal('status', const [
+          'ready',
+          'missing',
+          'error',
+          'stale',
+        ]),
+        fileCount = wire.required<List<Object?>>('files').length,
+        capturedAt = wire.date('capturedAt');
+
+  factory T3Checkpoint.fromJson(Map<String, Object?> json) =>
+      T3Checkpoint._(T3Wire(json, 'Checkpoint'));
+
+  final String id;
+  final String threadId;
+  final String scopeId;
+  final String? runId;
+  final int ordinalWithinScope;
+  final int? appRunOrdinal;
+  final String status;
+  final int fileCount;
+  final DateTime capturedAt;
+}
+
+final class T3RepositoryDiff {
+  T3RepositoryDiff._(T3Wire wire)
+      : name = wire.id('name'),
+        repositoryPath = wire.id('repositoryPath'),
+        relativePath = wire.required<String>('relativePath'),
+        diff = wire.required<String>('diff');
+
+  factory T3RepositoryDiff.fromJson(Map<String, Object?> json) =>
+      T3RepositoryDiff._(T3Wire(json, 'RepositoryDiff'));
+
+  final String name;
+  final String repositoryPath;
+  final String relativePath;
+  final String diff;
+}
+
+final class T3ThreadDiff {
+  T3ThreadDiff._(T3Wire wire)
+      : threadId = wire.id('threadId'),
+        fromTurnCount = wire.integer('fromTurnCount'),
+        toTurnCount = wire.integer('toTurnCount'),
+        diff = wire.required<String>('diff'),
+        repositories = wire.json['repositories'] == null
+            ? const []
+            : wire.objects('repositories', T3RepositoryDiff._) {
+    if (fromTurnCount > toTurnCount) {
+      wire.invalid('toTurnCount', 'an integer >= fromTurnCount');
+    }
+  }
+
+  factory T3ThreadDiff.fromJson(Map<String, Object?> json) =>
+      T3ThreadDiff._(T3Wire(json, 'ThreadTurnDiff'));
+
+  final String threadId;
+  final int fromTurnCount;
+  final int toTurnCount;
+  final String diff;
+  final List<T3RepositoryDiff> repositories;
+}
+
+final class T3CommandOutputFrame {
+  T3CommandOutputFrame._(T3Wire wire)
+      : kind = wire.literal('kind', const ['replace', 'append']),
+        text = wire.required<String>('text'),
+        truncated = wire.required<bool>('truncated'),
+        running = wire.required<bool>('running');
+
+  factory T3CommandOutputFrame.fromJson(Map<String, Object?> json) =>
+      T3CommandOutputFrame._(T3Wire(json, 'CommandOutputFrame'));
+
+  final String kind;
+  final String text;
+  final bool truncated;
+  final bool running;
+}
+
+final class T3PromptSuggestion {
+  T3PromptSuggestion._(T3Wire wire)
+      : runId = wire.id('runId'),
+        text = wire.required<String>('text');
+
+  factory T3PromptSuggestion.fromJson(Map<String, Object?> json) =>
+      T3PromptSuggestion._(T3Wire(json, 'PromptSuggestion'));
+
+  final String runId;
+  final String text;
+}
+
 final class T3ThreadProjection {
   T3ThreadProjection({
     required this.thread,
@@ -143,13 +246,15 @@ final class T3ThreadProjection {
     Iterable<Map<String, Object?>> messages = const [],
     Iterable<Map<String, Object?>> plans = const [],
     Iterable<Map<String, Object?>> subagents = const [],
+    Iterable<T3Checkpoint> checkpoints = const [],
   })  : runs = List.unmodifiable(runs),
         runtimeRequests = List.unmodifiable(runtimeRequests),
         turnItems = List.unmodifiable(turnItems),
         visibleTurnItems = _sort(visibleTurnItems),
         messages = List.unmodifiable(messages.map(T3Wire.freezeObject)),
         plans = List.unmodifiable(plans.map(T3Wire.freezeObject)),
-        subagents = List.unmodifiable(subagents.map(T3Wire.freezeObject));
+        subagents = List.unmodifiable(subagents.map(T3Wire.freezeObject)),
+        checkpoints = List.unmodifiable(checkpoints);
 
   const T3ThreadProjection._({
     required this.thread,
@@ -160,6 +265,7 @@ final class T3ThreadProjection {
     required this.messages,
     required this.plans,
     required this.subagents,
+    required this.checkpoints,
   });
 
   factory T3ThreadProjection.fromJson(Map<String, Object?> json) {
@@ -176,6 +282,12 @@ final class T3ThreadProjection {
       messages: wire.objects('messages', decodeMessage),
       plans: wire.objects('plans', decodePlan),
       subagents: wire.objects('subagents', decodeSubagent),
+      checkpoints: wire.json['checkpoints'] == null
+          ? const []
+          : wire.objects(
+              'checkpoints',
+              (row) => T3Checkpoint.fromJson(row.json),
+            ),
     );
   }
 
@@ -187,6 +299,18 @@ final class T3ThreadProjection {
   final List<Map<String, Object?>> messages;
   final List<Map<String, Object?>> plans;
   final List<Map<String, Object?>> subagents;
+  final List<T3Checkpoint> checkpoints;
+
+  int get latestReadyCheckpointTurnCount {
+    var latest = 0;
+    for (final checkpoint in checkpoints) {
+      if (checkpoint.status == 'ready' &&
+          checkpoint.ordinalWithinScope > latest) {
+        latest = checkpoint.ordinalWithinScope;
+      }
+    }
+    return latest;
+  }
 
   T3ThreadProjection copyWith({
     T3ThreadShell? thread,
@@ -197,6 +321,7 @@ final class T3ThreadProjection {
     Iterable<Map<String, Object?>>? messages,
     Iterable<Map<String, Object?>>? plans,
     Iterable<Map<String, Object?>>? subagents,
+    Iterable<T3Checkpoint>? checkpoints,
   }) =>
       T3ThreadProjection._(
         thread: thread ?? this.thread,
@@ -218,6 +343,9 @@ final class T3ThreadProjection {
         subagents: subagents == null
             ? this.subagents
             : List.unmodifiable(subagents.map(T3Wire.freezeObject)),
+        checkpoints: checkpoints == null
+            ? this.checkpoints
+            : List.unmodifiable(checkpoints),
       );
 
   static List<T3TurnItem> _sort(Iterable<T3TurnItem> items) =>

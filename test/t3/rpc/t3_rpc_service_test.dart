@@ -190,6 +190,229 @@ void main() {
     expect(await Future.wait(responses), List.filled(responses.length, [item]));
   });
 
+  test('uses v0.1.17 request tags and exact payloads', () async {
+    const secret = {
+      'threadId': 'thread-1',
+      'turnItemId': 'secret-1',
+      'answer': {'type': 'decline'},
+    };
+    const feedback = {
+      'threadId': 'thread-1',
+      'turnItemId': 'feedback-1',
+      'answer': 'send',
+      'includeConversation': false,
+    };
+    const asset = {
+      'resource': {'_tag': 'attachment', 'attachmentId': 'attachment-1'},
+      'disposition': 'inline',
+    };
+    const mutation = {
+      'type': 'project.update',
+      'commandId': 'command-1',
+      'projectId': 'project-1',
+      'pinned': false,
+    };
+    final answerSecret = service.secretsAnswerRequest(secret);
+    final answerFeedback = service.agentFeedbackAnswerRequest(feedback);
+    final responses = [
+      service.assetsCreateUrl(asset),
+      service.getArchivedShellSnapshot(),
+      service.getFullThreadDiff(threadId: 'thread-1', toTurnCount: 4),
+      service.getTurnDiff(
+        threadId: 'thread-1',
+        fromTurnCount: 1,
+        toTurnCount: 4,
+        ignoreWhitespace: false,
+      ),
+      service.projectsCreateNew(name: 'Sample'),
+      service.projectsMutate(mutation),
+      service.searchThreads(query: 'test'),
+      service.searchThreads(
+        query: 'another',
+        projectIds: ['project-1'],
+        limit: 3,
+        titlesOnly: false,
+      ),
+    ];
+    expect(
+      channel.sent.map((message) => [message['tag'], message['payload']]),
+      [
+        ['secrets.answerRequest', secret],
+        ['agentFeedback.answerRequest', feedback],
+        ['assets.createUrl', asset],
+        ['orchestration.getArchivedShellSnapshot', {}],
+        [
+          'orchestration.getFullThreadDiff',
+          {'threadId': 'thread-1', 'toTurnCount': 4},
+        ],
+        [
+          'orchestration.getTurnDiff',
+          {
+            'threadId': 'thread-1',
+            'fromTurnCount': 1,
+            'toTurnCount': 4,
+            'ignoreWhitespace': false,
+          },
+        ],
+        [
+          'projects.createNew',
+          {'name': 'Sample'}
+        ],
+        ['projects.mutate', mutation],
+        [
+          'orchestration.searchThreads',
+          {'query': 'test'}
+        ],
+        [
+          'orchestration.searchThreads',
+          {
+            'query': 'another',
+            'projectIds': ['project-1'],
+            'limit': 3,
+            'titlesOnly': false,
+          },
+        ],
+      ],
+    );
+
+    final returned = [
+      for (var i = 0; i < responses.length; i++) {'index': i},
+    ];
+    channel.receive([
+      for (var i = 0; i < channel.sent.length; i++)
+        {
+          '_tag': 'Exit',
+          'requestId': channel.sent[i]['id'],
+          'exit': {'_tag': 'Success', if (i >= 2) 'value': returned[i - 2]},
+        },
+    ]);
+    await Future.wait([answerSecret, answerFeedback]);
+    expect(await Future.wait(responses), returned);
+  });
+
+  test('propagates application failures from both request answers', () async {
+    final requests = {
+      'secrets.answerRequest': service.secretsAnswerRequest({}),
+      'agentFeedback.answerRequest': service.agentFeedbackAnswerRequest({}),
+    };
+    final assertions = [
+      for (final MapEntry(:key, :value) in requests.entries)
+        expectLater(
+          value,
+          throwsA(
+            isA<T3RpcException>().having(
+              (error) => error.method,
+              'method',
+              key,
+            ),
+          ),
+        ),
+    ];
+    channel.receive([
+      for (final request in channel.sent)
+        {
+          '_tag': 'Exit',
+          'requestId': request['id'],
+          'exit': {
+            '_tag': 'Failure',
+            'cause': [
+              {
+                '_tag': 'Fail',
+                'error': {'_tag': 'RequestError', 'message': 'Request expired'},
+              },
+            ],
+          },
+        },
+    ]);
+    await Future.wait(assertions);
+  });
+
+  test('streams output objects and nullable prompt suggestions', () async {
+    final output = service
+        .subscribeCommandOutput(threadId: 'thread-1', itemId: 'item-1')
+        .toList();
+    final suggestions = service.subscribePromptSuggestion('thread-1').toList();
+    expect(
+      channel.sent.map((message) => [message['tag'], message['payload']]),
+      [
+        [
+          'orchestration.subscribeCommandOutput',
+          {'threadId': 'thread-1', 'itemId': 'item-1'},
+        ],
+        [
+          'orchestration.subscribePromptSuggestion',
+          {'threadId': 'thread-1'}
+        ],
+      ],
+    );
+
+    const frame = {
+      'kind': 'append',
+      'text': 'done',
+      'truncated': false,
+      'running': false,
+    };
+    const suggestion = {'runId': 'run-1', 'text': 'Review changes'};
+    const chunks = [
+      [frame],
+      [null, suggestion, null],
+    ];
+    channel.receive([
+      for (var i = 0; i < chunks.length; i++) ...[
+        {
+          '_tag': 'Chunk',
+          'requestId': channel.sent[i]['id'],
+          'values': chunks[i],
+        },
+        {
+          '_tag': 'Exit',
+          'requestId': channel.sent[i]['id'],
+          'exit': {'_tag': 'Success'},
+        },
+      ],
+    ]);
+    expect(await output, [frame]);
+    expect(await suggestions, [null, suggestion, null]);
+  });
+
+  test(
+    'rejects malformed responses from the new object and stream RPCs',
+    () async {
+      final malformed = transportError(
+        T3RpcTransportFailureReason.malformedFrame,
+      );
+      final assertions = [
+        expectLater(service.getArchivedShellSnapshot(), throwsA(malformed)),
+        expectLater(
+          service.subscribeCommandOutput(
+            threadId: 'thread-1',
+            itemId: 'item-1',
+          ),
+          emitsInOrder([emitsError(malformed), emitsDone]),
+        ),
+        expectLater(
+          service.subscribePromptSuggestion('thread-1'),
+          emitsInOrder([emitsError(malformed), emitsDone]),
+        ),
+      ];
+      channel.receive([
+        for (final request in channel.sent.skip(1))
+          {
+            '_tag': 'Chunk',
+            'requestId': request['id'],
+            'values': [42],
+          },
+        for (final request in channel.sent)
+          {
+            '_tag': 'Exit',
+            'requestId': request['id'],
+            'exit': {'_tag': 'Success', 'value': null},
+          },
+      ]);
+      await Future.wait(assertions);
+    },
+  );
+
   test('rejects non-object unary results and stream items', () async {
     final malformed =
         transportError(T3RpcTransportFailureReason.malformedFrame);

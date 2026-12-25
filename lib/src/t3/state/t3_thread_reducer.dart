@@ -139,6 +139,19 @@ abstract final class T3ThreadReducer {
             T3ThreadProjection.decodeSubagent(event.object('payload'));
         return projection.copyWith(
             subagents: _upsert(projection.subagents, subagent, _recordId));
+      case 'checkpoint.captured':
+        final payload = event.object('payload');
+        final checkpoint = T3Checkpoint.fromJson(payload.json);
+        if (checkpoint.threadId != projection.thread.id) {
+          payload.invalid('threadId', 'the event thread ID');
+        }
+        return projection.copyWith(
+          checkpoints: _upsert(
+            projection.checkpoints,
+            checkpoint,
+            (row) => row.id,
+          ),
+        );
       case 'thread.created':
       case 'thread.archived':
       case 'thread.unarchived':
