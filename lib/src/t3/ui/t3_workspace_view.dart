@@ -10,7 +10,9 @@ import '../controller/t3_app_controller.dart';
 import '../model/t3_server_config.dart';
 import '../model/t3_shell_models.dart';
 import 't3_thread_view.dart';
+import 'widgets/t3_archived_threads_sheet.dart';
 import 'widgets/t3_model_picker_sheet.dart';
+import 'widgets/t3_project_editor_dialog.dart';
 import 'widgets/t3_provider_badge.dart';
 
 class T3WorkspaceView extends StatefulWidget {
@@ -20,6 +22,7 @@ class T3WorkspaceView extends StatefulWidget {
     required this.selectedProject,
     required this.onSelectedProjectChanged,
     required this.onOpenWebUi,
+    this.onOpenExternalUrl,
     this.pickAttachment,
     this.readAttachmentBytes,
     super.key,
@@ -30,6 +33,7 @@ class T3WorkspaceView extends StatefulWidget {
   final T3ProjectShell? selectedProject;
   final ValueChanged<String> onSelectedProjectChanged;
   final Future<void> Function(String? threadId) onOpenWebUi;
+  final Future<void> Function(Uri uri)? onOpenExternalUrl;
   final T3AttachmentPicker? pickAttachment;
   final T3AttachmentReader? readAttachmentBytes;
 
@@ -39,7 +43,9 @@ class T3WorkspaceView extends StatefulWidget {
 
 enum _T3ListMode { projects, threads }
 
-enum _ThreadAction { rename, pin, archive }
+enum _ThreadAction { rename, pin, settle, markRead, fork, archive, delete }
+
+enum _ProjectAction { create, rename, pin, archive, delete }
 
 class _T3WorkspaceViewState extends State<T3WorkspaceView> {
   final _search = TextEditingController();
@@ -104,6 +110,103 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
         }
       });
 
+  Future<void> _showArchivedThreads() {
+    final controller = _controller;
+    return showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => T3ArchivedThreadsSheet(
+        loadArchived: () async {
+          // The sheet starts loading during build. The RPC notifies listeners.
+          final data = await Future.microtask(controller.loadArchivedThreads);
+          return T3ArchivedThreadsData(
+            projects: data.projects,
+            threads: data.threads,
+          );
+        },
+        onUnarchive: (id) => controller.setThreadArchived(id, archived: false),
+        onDelete: controller.deleteThread,
+      ),
+    );
+  }
+
+  Future<void> _createProject() => _perform('create project', () async {
+        final draft = await T3ProjectEditorDialog.showCreate(context);
+        if (!mounted || draft == null) return;
+        final id = switch (draft.mode) {
+          T3ProjectCreateMode.newFolder => await _controller.createNewProject(
+              draft.title,
+            ),
+          T3ProjectCreateMode.existingPath => await _controller.createProject(
+              title: draft.title,
+              workspaceRoot: draft.workspaceRoot!,
+              createWorkspaceRootIfMissing: draft.createWorkspaceRootIfMissing,
+            ),
+        };
+        if (mounted) {
+          widget.onSelectedProjectChanged(id);
+          setState(() => _mode = _T3ListMode.projects);
+        }
+      });
+
+  Future<void> _deleteProject(T3ProjectShell project) async {
+    final shell = _controller.shellState;
+    final hasThreads =
+        shell.threads.values.any((thread) => thread.projectId == project.id) ||
+            shell.archivedThreads.values.any(
+              (thread) => thread.projectId == project.id,
+            );
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete project permanently?'),
+        content: Text(
+          hasThreads
+              ? 'Delete "${project.title}" and its threads?'
+              : 'Delete "${project.title}"? This project has no threads.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    await _controller.deleteProject(project.id, force: hasThreads);
+  }
+
+  Future<void> _projectAction(_ProjectAction action, T3ProjectShell? project) =>
+      switch (action) {
+        _ProjectAction.create => _createProject(),
+        _ProjectAction.rename => _perform('rename project', () async {
+            final title = await T3ProjectEditorDialog.showRename(
+              context,
+              initialTitle: project!.title,
+            );
+            if (!mounted || title == null || title == project.title) return;
+            await _controller.updateProject(project.id, title: title);
+          }),
+        _ProjectAction.pin => _perform(
+            project!.pinnedAt == null ? 'pin project' : 'unpin project',
+            () => _controller.updateProject(
+              project.id,
+              pinned: project.pinnedAt == null,
+            ),
+          ),
+        _ProjectAction.archive => _perform(
+            'archive project',
+            () => _controller.updateProject(project!.id, archived: true),
+          ),
+        _ProjectAction.delete =>
+          _perform('delete project', () => _deleteProject(project!)),
+      };
+
   Future<void> _renameThread(T3ThreadShell thread) =>
       _perform('rename thread', () async {
         final form = GlobalKey<FormState>();
@@ -153,6 +256,29 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
               pinned: thread.pinnedAt == null,
             ),
           ),
+        _ThreadAction.settle => _perform(
+            thread.settledAt == null ? 'settle thread' : 'unsettle thread',
+            () => _controller.setThreadSettled(
+              thread.id,
+              settled: thread.settledAt == null,
+            ),
+          ),
+        _ThreadAction.markRead => _perform(
+            thread.unread ? 'mark thread read' : 'mark thread unread',
+            () => thread.unread
+                ? _controller.markThreadVisited(thread.id)
+                : _controller.markThreadUnread(thread.id),
+          ),
+        _ThreadAction.fork => _perform('fork thread', () async {
+            await _controller.forkThread(thread.id);
+          }),
+        _ThreadAction.delete => _perform('delete thread', () async {
+            final confirmed = await confirmT3ThreadDeletion(
+              context,
+              thread.title,
+            );
+            if (mounted && confirmed) await _controller.deleteThread(thread.id);
+          }),
         _ThreadAction.archive => _perform(
             'archive thread',
             () => _controller.setThreadArchived(thread.id, archived: true),
@@ -192,6 +318,7 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
                         thread: thread,
                         onBack: wide ? null : _controller.clearActiveThread,
                         onOpenWebUi: () => widget.onOpenWebUi(threadId),
+                        onOpenExternalUrl: widget.onOpenExternalUrl,
                         pickAttachment: widget.pickAttachment,
                         readAttachmentBytes: widget.readAttachmentBytes,
                       ),
@@ -303,6 +430,13 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
                 );
           }).toList();
 
+    final threadList = _threadList(
+      showRecent,
+      project,
+      matches,
+      query.isNotEmpty,
+      providersById,
+    );
     return WorkspacePane(
       connectionStatus: _connectionStatus(config),
       newConversationLabel: 'New thread',
@@ -316,6 +450,44 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
         _mode = showProjects ? _T3ListMode.projects : _T3ListMode.threads;
       }),
       actions: [
+        if (connected) ...[
+          IconButton(
+            tooltip: 'Archived threads',
+            icon: const Icon(Icons.archive_outlined),
+            onPressed: _showArchivedThreads,
+          ),
+          PopupMenuButton<_ProjectAction>(
+            tooltip: 'Project actions',
+            icon: const Icon(Icons.create_new_folder_outlined),
+            onSelected: (action) => _projectAction(action, project),
+            itemBuilder: (_) => [
+              const PopupMenuItem(
+                value: _ProjectAction.create,
+                child: Text('New project'),
+              ),
+              if (project != null) ...[
+                const PopupMenuItem(
+                  value: _ProjectAction.rename,
+                  child: Text('Rename project'),
+                ),
+                PopupMenuItem(
+                  value: _ProjectAction.pin,
+                  child: Text(
+                    project.pinnedAt == null ? 'Pin project' : 'Unpin project',
+                  ),
+                ),
+                const PopupMenuItem(
+                  value: _ProjectAction.archive,
+                  child: Text('Archive project'),
+                ),
+                const PopupMenuItem(
+                  value: _ProjectAction.delete,
+                  child: Text('Delete project'),
+                ),
+              ],
+            ],
+          ),
+        ],
         IconButton(
           tooltip: 'Open T3 Web UI',
           icon: const Icon(Icons.open_in_new),
@@ -341,13 +513,13 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
           ? const WorkspaceEmptySection(
               message: 'Connect an SSH host to load T3 threads.',
             )
-          : _threadList(
-              showRecent,
-              project,
-              matches,
-              query.isNotEmpty,
-              providersById,
-            ),
+          : connected
+              ? RefreshIndicator(
+                  onRefresh: () =>
+                      _perform('refresh threads', _controller.refreshShell),
+                  child: threadList,
+                )
+              : threadList,
     );
   }
 
@@ -386,10 +558,11 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
   ) {
     if (_controller.isShellStale &&
         _controller.shellState.snapshotSequence < 0) {
-      return const SizedBox.shrink();
+      return ListView(physics: const AlwaysScrollableScrollPhysics());
     }
     if (!showRecent && project == null) {
       return ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
         children: [
           ListTile(
             title: Text(
@@ -403,6 +576,7 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
     }
 
     return ListView.builder(
+      physics: const AlwaysScrollableScrollPhysics(),
       itemCount: threads.isEmpty ? 2 : threads.length + 1,
       itemBuilder: (context, index) {
         if (index == 0) {
@@ -492,6 +666,23 @@ class _ThreadRow extends StatelessWidget {
         spacing: 6,
         runSpacing: 2,
         children: [
+          if (thread.unread)
+            Tooltip(
+              message: 'Unread',
+              child: Container(
+                width: 8,
+                height: 8,
+                decoration: BoxDecoration(
+                  color: colors.primary,
+                  shape: BoxShape.circle,
+                ),
+              ),
+            ),
+          if (thread.settledAt != null)
+            const Tooltip(
+              message: 'Settled',
+              child: Icon(Icons.check_circle_outline, size: 16),
+            ),
           T3ProviderBadge(
             providerInstanceId: thread.providerInstanceId,
             label: providerLabel,
@@ -530,9 +721,22 @@ class _ThreadRow extends StatelessWidget {
             value: _ThreadAction.pin,
             child: Text(pinned ? 'Unpin' : 'Pin'),
           ),
+          PopupMenuItem(
+            value: _ThreadAction.settle,
+            child: Text(thread.settledAt == null ? 'Settle' : 'Unsettle'),
+          ),
+          PopupMenuItem(
+            value: _ThreadAction.markRead,
+            child: Text(thread.unread ? 'Mark read' : 'Mark unread'),
+          ),
+          const PopupMenuItem(value: _ThreadAction.fork, child: Text('Fork')),
           const PopupMenuItem(
             value: _ThreadAction.archive,
             child: Text('Archive'),
+          ),
+          const PopupMenuItem(
+            value: _ThreadAction.delete,
+            child: Text('Delete'),
           ),
         ],
       ),

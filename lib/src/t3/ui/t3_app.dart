@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../connection_lifecycle.dart';
 import '../../diagnostics.dart';
 import '../../ports/port_forward.dart';
+import '../../transport/download_queue.dart';
 import '../../ui/app_theme.dart';
+import '../../ui/document_preview.dart';
 import '../../ui/preview_browser.dart';
 import '../../ui/widgets/remote_file_actions.dart';
 import '../../ui/widgets/remote_port_link_scope.dart';
@@ -37,6 +40,11 @@ enum _T3Section { hosts, threads }
 
 class _T3AppState extends State<T3App> {
   final _messenger = GlobalKey<ScaffoldMessengerState>();
+  late final ConnectionLifecycle _lifecycle = ConnectionLifecycle(
+    onBackground: () => _controller.enterBackground(),
+    onForeground: () =>
+        _controller.restoreForegroundConnection(throwOnProbeError: false),
+  );
   late T3AppController _controller;
   late T3ConnectionPhase _phase;
   late _T3Section _section;
@@ -46,6 +54,7 @@ class _T3AppState extends State<T3App> {
   void initState() {
     super.initState();
     _initialize();
+    WidgetsBinding.instance.addObserver(_lifecycle);
   }
 
   @override
@@ -67,6 +76,7 @@ class _T3AppState extends State<T3App> {
             : _T3Section.hosts;
     _projectId = null;
     controller.addListener(_connectionChanged);
+    controller.observeNetwork();
     try {
       await controller.initialize();
     } catch (error) {
@@ -195,6 +205,7 @@ class _T3AppState extends State<T3App> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(_lifecycle);
     _controller.removeListener(_connectionChanged);
     if (widget.controller == null) _controller.dispose();
     super.dispose();
@@ -221,6 +232,7 @@ class _T3AppState extends State<T3App> {
         controller.shellState.threads[controller.activeThreadId];
     final activeProject =
         thread == null ? project : controller.projectById(thread.projectId);
+    final activeCwd = thread?.worktreePath ?? activeProject?.workspaceRoot;
     final actions = _actions(context, controller);
     WorkspaceNavigation navigation({List<Widget>? desktopActions}) =>
         WorkspaceNavigation(
@@ -242,6 +254,7 @@ class _T3AppState extends State<T3App> {
           selectedProject: project,
           onSelectedProjectChanged: (id) => setState(() => _projectId = id),
           onOpenWebUi: _openWebUi,
+          onOpenExternalUrl: _openUrl,
           pickAttachment: widget.pickAttachment,
           readAttachmentBytes: widget.readAttachmentBytes,
         ),
@@ -250,9 +263,39 @@ class _T3AppState extends State<T3App> {
     return RemotePortLinkScope(
       onOpen: _openRemotePortLink,
       child: RemoteFileActions(
-        download: (href) => controller.enqueueRemoteFileDownload(
-          href,
-          cwd: activeProject?.workspaceRoot,
+        download: (href) =>
+            controller.enqueueRemoteFileDownload(href, cwd: activeCwd),
+        documentWorkingDirectory: activeCwd,
+        cancelDownload: controller.cancelPreview,
+        previewVideo: (link, {onProgress, onReady}) => controller.previewVideo(
+          link,
+          cwd: activeCwd,
+          onProgress: onProgress,
+          onReady: onReady,
+        ),
+        previewVisualization: (path, {onProgress, onReady}) =>
+            controller.previewVisualization(
+          path,
+          cwd: activeCwd,
+          onProgress: onProgress,
+          onReady: onReady,
+        ),
+        previewDocument: (link, {onProgress, onReady}) =>
+            controller.previewDocument(
+          link,
+          cwd: activeCwd,
+          onProgress: onProgress,
+          open: (file, name, kind) async {
+            if (!context.mounted) return false;
+            onReady?.call();
+            await Navigator.of(context, rootNavigator: true).push<void>(
+              MaterialPageRoute(
+                builder: (_) =>
+                    DocumentPreview(file: file, name: name, kind: kind),
+              ),
+            );
+            return true;
+          },
         ),
         child: Scaffold(
           appBar: wide
@@ -296,9 +339,18 @@ class _T3AppState extends State<T3App> {
           onPressed: () => showModalBottomSheet<void>(
             context: context,
             isScrollControlled: true,
-            builder: (_) => T3DownloadsSheet(
-              queue: queue,
-              onOpenDownload: controller.openDownload,
+            builder: (_) => ListenableBuilder(
+              listenable: controller,
+              builder: (_, __) => T3DownloadsSheet(
+                queue: queue,
+                location: controller.downloadLocation,
+                downloadFolder: controller.downloadFolder,
+                onOpenDownload: controller.openDownload,
+                onOpenFolder: () => PublicDownloadStorage.showFolder(
+                  folder: controller.downloadFolder,
+                ),
+                onChangeFolder: controller.setDownloadFolder,
+              ),
             ),
           ),
         ),
@@ -342,6 +394,7 @@ class _T3AppState extends State<T3App> {
         },
         child: const Icon(Icons.lan_outlined),
       ),
+      if (Diagnostics.supported) const _DiagnosticExport(),
       IconButton(
         tooltip: 'Open T3 Web UI',
         icon: const Icon(Icons.open_in_new),
@@ -361,11 +414,99 @@ class _T3AppState extends State<T3App> {
               dimension: 16,
               child: CircularProgressIndicator(strokeWidth: 2),
             ),
-          T3ConnectionPhase.disconnected =>
-            const Icon(Icons.cloud_off_outlined),
+          T3ConnectionPhase.disconnected => const Icon(
+              Icons.cloud_off_outlined,
+            ),
         },
         onPressed: canDisconnect ? _disconnect : null,
       ),
     ];
   }
+}
+
+enum _DiagnosticAction { export, clear }
+
+class _DiagnosticExport extends StatefulWidget {
+  const _DiagnosticExport();
+
+  @override
+  State<_DiagnosticExport> createState() => _DiagnosticExportState();
+}
+
+class _DiagnosticExportState extends State<_DiagnosticExport> {
+  bool _busy = false;
+
+  Future<void> _run(_DiagnosticAction action) async {
+    final clear = action == _DiagnosticAction.clear;
+    if (clear) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Clear connection logs?'),
+          content: const Text(
+            'Delete diagnostic logs stored in this app. '
+            'New events will continue to be recorded.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Clear logs'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+    }
+
+    setState(() => _busy = true);
+    try {
+      if (clear) {
+        await Diagnostics.clear();
+        _showResult('Connection logs cleared');
+      } else if (await Diagnostics.export()) {
+        _showResult('Connection diagnostics saved');
+      }
+    } catch (error) {
+      Diagnostics.record('t3.diagnosticsActionFailed', {
+        'action': action.name,
+        ...Diagnostics.errorFields(error),
+      });
+      _showResult(
+        clear
+            ? 'Could not clear logs. Try again.'
+            : 'Could not export diagnostics. Try again.',
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _showResult(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  @override
+  Widget build(BuildContext context) => PopupMenuButton<_DiagnosticAction>(
+        tooltip: 'Connection diagnostics',
+        enabled: !_busy,
+        onSelected: _run,
+        icon: const Icon(Icons.bug_report_outlined),
+        itemBuilder: (_) => const [
+          PopupMenuItem(
+            value: _DiagnosticAction.export,
+            child: Text('Export connection diagnostics'),
+          ),
+          PopupMenuItem(
+            value: _DiagnosticAction.clear,
+            child: Text('Clear connection logs'),
+          ),
+        ],
+      );
 }

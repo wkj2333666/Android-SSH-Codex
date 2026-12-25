@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 
 import '../../attachments.dart';
 import '../../diagnostics.dart';
+import '../../ui/widgets/composer_keyboard_shortcuts.dart';
 import '../../ui/widgets/conversation_composer.dart';
 import '../../ui/widgets/model_settings_button.dart';
 import '../../ui/widgets/timeline_item.dart' show TimelineActivityPanel;
@@ -17,6 +18,7 @@ import '../model/t3_thread_models.dart';
 import '../model/t3_turn_item.dart';
 import '../transport/t3_attachment_uploader.dart';
 import 'widgets/t3_attachment_strip.dart';
+import 'widgets/t3_diff_sheet.dart';
 import 'widgets/t3_model_picker_sheet.dart';
 import 'widgets/t3_queue_panel.dart';
 import 'widgets/t3_turn_item_tile.dart';
@@ -32,6 +34,7 @@ class T3ThreadView extends StatefulWidget {
     required this.thread,
     required this.onOpenWebUi,
     this.onBack,
+    this.onOpenExternalUrl,
     this.pickAttachment,
     this.readAttachmentBytes,
     super.key,
@@ -42,6 +45,7 @@ class T3ThreadView extends StatefulWidget {
   final T3ThreadShell? thread;
   final VoidCallback? onBack;
   final Future<void> Function() onOpenWebUi;
+  final Future<void> Function(Uri uri)? onOpenExternalUrl;
   final T3AttachmentPicker? pickAttachment;
   final T3AttachmentReader? readAttachmentBytes;
 
@@ -49,7 +53,7 @@ class T3ThreadView extends StatefulWidget {
   State<T3ThreadView> createState() => _T3ThreadViewState();
 }
 
-enum _ThreadAction { model, openWebUi, forceStop }
+enum _ThreadAction { model, openWebUi, forceStop, fork, delete }
 
 class _T3ThreadViewState extends State<T3ThreadView> {
   final _draft = TextEditingController();
@@ -57,6 +61,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
   bool _picking = false;
   bool _sending = false;
   bool _updatingSettings = false;
+  T3SendMode _sendMode = T3SendMode.auto;
   T3ServerConfig? _settingsConfig;
   _AcknowledgedSetting<T3ModelSelection>? _acknowledgedModel;
   _AcknowledgedSetting<T3RuntimeMode>? _acknowledgedRuntimeMode;
@@ -89,8 +94,37 @@ class _T3ThreadViewState extends State<T3ThreadView> {
       (text.trim().isNotEmpty || _attachments.isNotEmpty);
 
   @override
+  void initState() {
+    super.initState();
+    _restoreDraft();
+    _draft.addListener(_persistDraft);
+  }
+
+  void _restoreDraft() {
+    final text = _controller.draftTextForThread(widget.threadId);
+    _draft.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+  }
+
+  void _persistDraft() =>
+      _controller.setDraftTextForThread(widget.threadId, _draft.text);
+
+  @override
   void didUpdateWidget(T3ThreadView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final threadChanged = oldWidget.threadId != widget.threadId ||
+        oldWidget.controller != widget.controller;
+    if (threadChanged ||
+        _draft.text != _controller.draftTextForThread(widget.threadId)) {
+      _draft.removeListener(_persistDraft);
+      _restoreDraft();
+      _draft.addListener(_persistDraft);
+    }
+    if (threadChanged || _controller.activeThreadState.activeRun == null) {
+      _sendMode = T3SendMode.auto;
+    }
     final thread = widget.thread;
     if (thread == null ||
         oldWidget.threadId != widget.threadId ||
@@ -318,8 +352,10 @@ class _T3ThreadViewState extends State<T3ThreadView> {
         );
         if (!mounted || selected == null) return;
 
-        final changeModel =
-            !_sameModel(current.modelSelection, selected.modelSelection);
+        final changeModel = !_sameModel(
+          current.modelSelection,
+          selected.modelSelection,
+        );
         final changeRuntime = current.runtimeMode != selected.runtimeMode;
         final changeInteraction =
             current.interactionMode != selected.interactionMode;
@@ -403,19 +439,29 @@ class _T3ThreadViewState extends State<T3ThreadView> {
         {for (final option in second.options) option.id: option.value},
       );
 
-  Future<void> _send(T3ModelSelection selection) async {
+  Future<void> _send(T3ModelSelection selection, T3SendMode sendMode) async {
     final draft = _draft.text;
     if (!_canSend(draft)) return;
+    final controller = _controller;
+    final threadId = widget.threadId;
     final attachments = _readyAttachments;
     setState(() => _sending = true);
     try {
-      await _controller.sendMessage(
-        threadId: widget.threadId,
+      await controller.sendMessage(
+        threadId: threadId,
         text: draft,
         modelSelection: selection,
         attachments: attachments,
+        sendMode: sendMode,
       );
-      if (mounted && _draft.text == draft) _draft.clear();
+      if (controller.draftTextForThread(threadId) == draft) {
+        controller.setDraftTextForThread(threadId, '');
+        if (mounted &&
+            _controller == controller &&
+            widget.threadId == threadId) {
+          _draft.clear();
+        }
+      }
       _attachments.clear();
     } catch (error) {
       _showError('send message', error);
@@ -429,9 +475,22 @@ class _T3ThreadViewState extends State<T3ThreadView> {
     }
   }
 
-  Widget _tile(T3TurnItem item, Map<String, T3RuntimeRequest> requests) {
+  Stream<T3CommandOutputFrame> _subscribeCommandOutput(
+    String threadId,
+    String itemId,
+  ) =>
+      _controller.subscribeCommandOutput(threadId: threadId, itemId: itemId);
+
+  Widget _tile(
+    T3TurnItem item,
+    Map<String, T3RuntimeRequest> requests,
+    T3ThreadShell? thread, {
+    bool inActivityGroup = false,
+  }) {
     final threadId = widget.threadId;
     final connected = _canUseThreadState;
+    final selection =
+        thread == null ? null : _settingsFor(thread).modelSelection;
     final requestId = switch (item) {
       T3ApprovalRequestItem(:final requestId) ||
       T3UserInputRequestItem(:final requestId) =>
@@ -442,6 +501,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
     return T3TurnItemTile(
       key: ValueKey(item.id),
       item: item,
+      inActivityGroup: inActivityGroup,
       runtimeRequest: requests[requestId],
       onRespondApproval: connected
           ? (id, decision, feedback) => _perform(
@@ -473,10 +533,71 @@ class _T3ThreadViewState extends State<T3ThreadView> {
                 ),
               )
           : null,
+      loadAttachmentImage:
+          connected ? _controller.loadAttachmentImageBytes : null,
+      onSaveSecretSingle: connected
+          ? (id, secret) => _controller.answerSecretRequestSingle(
+                threadId: threadId,
+                turnItemId: id,
+                secret: secret,
+              )
+          : null,
+      onSaveSecretFields: connected
+          ? (id, values) => _controller.answerSecretRequestFields(
+                threadId: threadId,
+                turnItemId: id,
+                values: values,
+              )
+          : null,
+      onDeclineSecret: connected
+          ? (id) => _controller.declineSecretRequest(
+                threadId: threadId,
+                turnItemId: id,
+              )
+          : null,
+      onOpenExternalUrl: widget.onOpenExternalUrl,
+      onRespondFeedback: connected
+          ? (id, {required send, includeConversation}) =>
+              _controller.answerFeedbackRequest(
+                threadId: threadId,
+                turnItemId: id,
+                send: send,
+                includeConversation: includeConversation,
+              )
+          : null,
+      onOpenWebUi: connected ? () => unawaited(widget.onOpenWebUi()) : null,
+      onOpenThread: connected
+          ? (targetId) => unawaited(
+                _perform(
+                    'open thread', () => _controller.selectThread(targetId)),
+              )
+          : null,
+      onImplementPlan: connected && selection != null
+          ? (planThreadId, planId) async {
+              final controller = _controller;
+              final currentThread = _reportedThread ?? thread;
+              if (currentThread != null &&
+                  _settingsFor(currentThread).interactionMode ==
+                      T3InteractionMode.plan) {
+                await controller.updateInteractionMode(
+                  threadId,
+                  T3InteractionMode.defaultMode,
+                );
+              }
+              await controller.sendMessage(
+                threadId: threadId,
+                text: 'Implement the plan.',
+                modelSelection: selection,
+                sourcePlanThreadId: planThreadId,
+                sourcePlanId: planId,
+              );
+            }
+          : null,
+      subscribeCommandOutput: connected ? _subscribeCommandOutput : null,
     );
   }
 
-  Widget _timeline(T3ThreadStreamState state) {
+  Widget _timeline(T3ThreadStreamState state, T3ThreadShell? thread) {
     final projection = state.projection;
     if (projection == null) {
       if (_controller.activeThreadError != null) return const SizedBox.shrink();
@@ -506,7 +627,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
           final rowIndex = rows.length - index - 1;
           final row = rows[rowIndex];
           if (T3TurnItemTile.groupedActivityLabel(row.first) == null) {
-            return _tile(row.single, requests);
+            return _tile(row.single, requests, thread);
           }
           return TimelineActivityPanel(
             key: keys[rowIndex],
@@ -514,11 +635,8 @@ class _T3ThreadViewState extends State<T3ThreadView> {
               for (final item in row)
                 T3TurnItemTile.groupedActivityLabel(item)!,
             ],
-            itemBuilder: (context, index) => T3TurnItemTile(
-              key: ValueKey(row[index].id),
-              item: row[index],
-              inActivityGroup: true,
-            ),
+            itemBuilder: (context, index) =>
+                _tile(row[index], requests, thread, inActivityGroup: true),
           );
         }
         return Center(
@@ -562,7 +680,28 @@ class _T3ThreadViewState extends State<T3ThreadView> {
         : ValueKey(('activity', first.id));
   }
 
-  Widget _composer(T3ThreadShell? thread, VoidCallback? onChangeModel) {
+  bool _acceptSuggestion() {
+    final text = _controller.promptSuggestion?.text;
+    if (!_canUseThreadState ||
+        text == null ||
+        text.trim().isEmpty ||
+        _draft.text.isNotEmpty) {
+      return false;
+    }
+    _draft.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    _controller.clearPromptSuggestion();
+    return true;
+  }
+
+  Widget _composer(
+    T3ThreadShell? thread,
+    VoidCallback? onChangeModel,
+    T3Run? run,
+    T3Run? activeRunningRun,
+  ) {
     final attachments = [for (final pending in _attachments) pending.draft];
     final settings = thread == null ? null : _settingsFor(thread);
     final selection = settings?.modelSelection;
@@ -579,8 +718,46 @@ class _T3ThreadViewState extends State<T3ThreadView> {
         : t3AgentLabel(provider, providers);
     final modelLabel = model?.name ?? selection?.model;
 
+    final suggestion = _controller.promptSuggestion;
+    final effectiveSendMode = run == null ||
+            (_sendMode == T3SendMode.steer && activeRunningRun == null)
+        ? T3SendMode.auto
+        : _sendMode;
+    final (sendTooltip, sendIcon) = switch (effectiveSendMode) {
+      T3SendMode.auto => ('Send message', Icons.arrow_upward),
+      T3SendMode.steer => ('Steer current run', Icons.redo),
+      T3SendMode.queue => ('Queue message', Icons.schedule),
+    };
+    final send =
+        selection == null ? null : () => _send(selection, effectiveSendMode);
+
     return ConversationComposer(
       settings: ComposerSettingsBar(
+        trailing: run == null
+            ? null
+            : PopupMenuButton<T3SendMode>(
+                key: const Key('t3-send-mode-picker'),
+                tooltip: 'Send mode',
+                icon: Icon(sendIcon),
+                enabled: _canUseThreadState && !_sending,
+                initialValue: effectiveSendMode,
+                onSelected: (mode) => setState(() => _sendMode = mode),
+                itemBuilder: (_) => [
+                  const PopupMenuItem(
+                    value: T3SendMode.auto,
+                    child: Text('Auto — start or steer'),
+                  ),
+                  PopupMenuItem(
+                    value: T3SendMode.steer,
+                    enabled: activeRunningRun != null,
+                    child: const Text('Steer — redirect active run'),
+                  ),
+                  const PopupMenuItem(
+                    value: T3SendMode.queue,
+                    child: Text('Queue — send after active run'),
+                  ),
+                ],
+              ),
         child: Tooltip(
           message: settings == null
               ? agentLabel
@@ -598,6 +775,33 @@ class _T3ThreadViewState extends State<T3ThreadView> {
         ),
       ),
       aboveInput: [
+        if (suggestion != null &&
+            suggestion.text.trim().isNotEmpty &&
+            _canUseThreadState)
+          ValueListenableBuilder(
+            valueListenable: _draft,
+            builder: (context, draft, _) => draft.text.isEmpty
+                ? Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: ActionChip(
+                        key: const Key('t3-prompt-suggestion'),
+                        avatar: const Icon(
+                          Icons.auto_awesome_outlined,
+                          size: 16,
+                        ),
+                        label: Text(
+                          suggestion.text,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        onPressed: _acceptSuggestion,
+                      ),
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
         if (attachments.isNotEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -622,16 +826,48 @@ class _T3ThreadViewState extends State<T3ThreadView> {
           PopupMenuItem(value: false, child: Text('Attach file')),
         ],
       ),
-      input: ComposerTextField(controller: _draft, hint: 'Message T3'),
+      input: ComposerKeyboardShortcuts(
+        controller: _draft,
+        onSend: send,
+        onAcceptPrediction: _acceptSuggestion,
+        child: ComposerTextField(controller: _draft, hint: 'Message T3'),
+      ),
       send: ValueListenableBuilder(
         valueListenable: _draft,
         builder: (context, draft, _) => IconButton.filled(
-          tooltip: 'Send message',
-          onPressed: selection != null && _canSend(draft.text)
-              ? () => _send(selection)
-              : null,
-          icon: const Icon(Icons.arrow_upward),
+          tooltip: sendTooltip,
+          onPressed: _canSend(draft.text) ? send : null,
+          icon: Icon(sendIcon),
         ),
+      ),
+    );
+  }
+
+  Future<void> _showDiff(String threadId, String title) {
+    final controller = _controller;
+    return showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => T3DiffSheet(
+        threadTitle: title,
+        loadDiff: ({required ignoreWhitespace}) async {
+          // The sheet starts loading during build. The RPC notifies listeners.
+          final diff = await Future.microtask(() => controller.loadThreadDiff(
+                threadId,
+                ignoreWhitespace: ignoreWhitespace,
+              ));
+          return T3DiffViewData(
+            diff: diff.diff,
+            repositories: [
+              for (final repo in diff.repositories)
+                T3RepoDiffViewData(
+                  name: repo.name,
+                  relativePath: repo.relativePath,
+                  diff: repo.diff,
+                ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -643,6 +879,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
     final connected = _controller.isConnected;
     final projection = state.projection;
     final run = state.activeRun;
+    final activeRunningRun = run?.status == T3RunStatus.queued ? null : run;
     final threadId = widget.threadId;
     final changeModel = thread != null &&
             connected &&
@@ -666,6 +903,17 @@ class _T3ThreadViewState extends State<T3ThreadView> {
             () => _controller.interruptActiveRun(threadId),
           ),
           onOpenWebUi: widget.onOpenWebUi,
+          onViewDiff: () => _showDiff(threadId, thread?.title ?? 'Thread'),
+          onFork: () => _perform('fork thread', () async {
+            await _controller.forkThread(threadId);
+          }),
+          onDelete: () => _perform('delete thread', () async {
+            final confirmed = await confirmT3ThreadDeletion(
+              context,
+              thread?.title ?? 'Thread',
+            );
+            if (mounted && confirmed) await _controller.deleteThread(threadId);
+          }),
           onForceStop: () => _perform(
             'force stop thread',
             () => _controller.forceStopThread(threadId),
@@ -674,9 +922,11 @@ class _T3ThreadViewState extends State<T3ThreadView> {
         const Divider(height: 1),
         if (_controller.activeThreadError != null)
           ListTile(
-            title: Text(projection == null
-                ? 'Could not load this thread'
-                : 'Thread updates stopped'),
+            title: Text(
+              projection == null
+                  ? 'Could not load this thread'
+                  : 'Thread updates stopped',
+            ),
             trailing: TextButton(
               onPressed: connected
                   ? () => _perform(
@@ -687,13 +937,12 @@ class _T3ThreadViewState extends State<T3ThreadView> {
               child: const Text('Retry'),
             ),
           ),
-        Expanded(child: _timeline(state)),
+        Expanded(child: _timeline(state, thread)),
         T3QueuePanel(
           queuedRuns: projection == null
               ? const []
               : T3QueuedRunView.fromProjection(projection),
-          activeRunningRunId:
-              run?.status == T3RunStatus.queued ? null : run?.id,
+          activeRunningRunId: activeRunningRun?.id,
           queueHeld: projection?.runs.any((run) => run.queueHeld) ?? false,
           enabled: _canUseThreadState,
           onPromoteToSteer: (queuedRunId, targetRunId) =>
@@ -711,7 +960,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
               _controller.cancelQueuedRun(threadId: threadId, runId: runId),
           onResumeQueue: () => _controller.resumeQueue(threadId),
         ),
-        _composer(thread, changeModel),
+        _composer(thread, changeModel, run, activeRunningRun),
       ],
     );
   }
@@ -727,6 +976,9 @@ class _ThreadHeader extends StatelessWidget {
     required this.onInterrupt,
     required this.onOpenWebUi,
     required this.onForceStop,
+    required this.onViewDiff,
+    required this.onFork,
+    required this.onDelete,
   });
 
   final T3ThreadShell? thread;
@@ -737,6 +989,9 @@ class _ThreadHeader extends StatelessWidget {
   final VoidCallback onInterrupt;
   final VoidCallback onOpenWebUi;
   final VoidCallback onForceStop;
+  final VoidCallback onViewDiff;
+  final VoidCallback onFork;
+  final VoidCallback onDelete;
 
   @override
   Widget build(BuildContext context) {
@@ -765,6 +1020,11 @@ class _ThreadHeader extends StatelessWidget {
               onPressed: connected ? onInterrupt : null,
               icon: const Icon(Icons.stop_circle_outlined),
             ),
+          IconButton(
+            tooltip: 'View diff',
+            icon: const Icon(Icons.difference_outlined),
+            onPressed: connected ? onViewDiff : null,
+          ),
           PopupMenuButton<_ThreadAction>(
             tooltip: 'Thread actions',
             enabled: connected,
@@ -772,6 +1032,8 @@ class _ThreadHeader extends StatelessWidget {
               _ThreadAction.model => onChangeModel!(),
               _ThreadAction.openWebUi => onOpenWebUi(),
               _ThreadAction.forceStop => onForceStop(),
+              _ThreadAction.fork => onFork(),
+              _ThreadAction.delete => onDelete(),
             },
             itemBuilder: (_) => [
               if (thread != null)
@@ -787,6 +1049,14 @@ class _ThreadHeader extends StatelessWidget {
               const PopupMenuItem(
                 value: _ThreadAction.forceStop,
                 child: Text('Force stop'),
+              ),
+              const PopupMenuItem(
+                value: _ThreadAction.fork,
+                child: Text('Fork thread'),
+              ),
+              const PopupMenuItem(
+                value: _ThreadAction.delete,
+                child: Text('Delete thread'),
               ),
             ],
           ),
@@ -829,3 +1099,26 @@ final class _PendingAttachment {
     );
   }
 }
+
+Future<bool> confirmT3ThreadDeletion(
+  BuildContext context,
+  String title,
+) async =>
+    await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete thread permanently?'),
+        content: Text(title),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    ) ??
+    false;

@@ -322,8 +322,8 @@ final class T3AppController extends ChangeNotifier {
       String? restoredFolder;
       if (storedFolder is String) {
         try {
-          _downloadFolder =
-              restoredFolder = _normalizeDownloadFolder(storedFolder);
+          _downloadFolder = restoredFolder =
+              PublicDownloadStorage.normalizeFolder(storedFolder);
         } on ArgumentError catch (error) {
           Diagnostics.record(
             't3.downloadFolderRestoreFailed',
@@ -340,7 +340,10 @@ final class T3AppController extends ChangeNotifier {
         'downloads': downloadQueue.toJson(),
         if (restoredFolder != null) 'downloadFolder': restoredFolder,
       };
+      PublicDownloadStorage.configureFolder(_downloadFolder);
       _onDownloadFolderChanged?.call(_downloadFolder);
+    } else {
+      PublicDownloadStorage.configureFolder(_downloadFolder);
     }
     _changed();
   }
@@ -384,10 +387,11 @@ final class T3AppController extends ChangeNotifier {
       _persistWorkspace('downloads', downloadQueue.toJson());
 
   Future<void> setDownloadFolder(String folder) async {
-    final normalized = _normalizeDownloadFolder(folder);
+    final normalized = PublicDownloadStorage.normalizeFolder(folder);
     if (_workspacePreferences == null && _store is WorkspaceStore) {
       await initialize();
     }
+    await PublicDownloadStorage.syncFolder(normalized);
     _downloadFolder = normalized;
     _onDownloadFolderChanged?.call(normalized);
     _persistWorkspace('downloadFolder', normalized);
@@ -396,23 +400,6 @@ final class T3AppController extends ChangeNotifier {
     } finally {
       _changed();
     }
-  }
-
-  static String _normalizeDownloadFolder(String folder) {
-    final normalized = folder.trim();
-    if (normalized.isEmpty) return normalized;
-    final invalidCharacters = RegExp(r'[:*?"<>|\\\x00-\x1f]');
-    if (normalized.length > 80 ||
-        normalized.split('/').any(
-              (segment) =>
-                  segment.isEmpty ||
-                  segment == '.' ||
-                  segment == '..' ||
-                  invalidCharacters.hasMatch(segment),
-            )) {
-      throw ArgumentError('Invalid Downloads subfolder.', 'folder');
-    }
-    return normalized;
   }
 
   void _persistWorkspace(String key, Object? value) {
@@ -521,7 +508,11 @@ final class T3AppController extends ChangeNotifier {
         final size = await file.length();
         cancellation.check();
         onProgress(DownloadProgress(size, size, saving: true));
-        return PublicDownloadStorage.save(file.path, entry.name);
+        return PublicDownloadStorage.save(
+          file.path,
+          entry.name,
+          folder: _downloadFolder,
+        );
       },
     );
   }
@@ -704,7 +695,8 @@ final class T3AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> restoreForegroundConnection() async {
+  Future<void> restoreForegroundConnection(
+      {bool throwOnProbeError = true}) async {
     Diagnostics.record('t3.connection.foreground', {'phase': phase.name});
     _inBackground = false;
     if (selectedHost == null ||
@@ -717,7 +709,15 @@ final class T3AppController extends ChangeNotifier {
     } else if (phase == T3ConnectionPhase.reconnecting) {
       await _retryConnection();
     } else if (phase == T3ConnectionPhase.connected) {
-      await _probeConnection();
+      try {
+        await _probeConnection();
+      } on T3RpcException catch (error) {
+        Diagnostics.record(
+          't3.connection.probeFailed',
+          Diagnostics.errorFields(error),
+        );
+        if (throwOnProbeError) rethrow;
+      }
     }
   }
 
