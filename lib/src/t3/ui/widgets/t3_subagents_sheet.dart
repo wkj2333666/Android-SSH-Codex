@@ -45,19 +45,26 @@ class T3SubagentsSheet extends StatefulWidget {
 }
 
 class _T3SubagentsSheetState extends State<T3SubagentsSheet> {
+  final _search = TextEditingController();
   late List<T3SubagentSummary> _subagents;
   bool _loading = false;
   String? _openingThreadId;
   String? _loadError;
   String? _openError;
 
-  bool get _busy => _loading || _openingThreadId != null;
+  bool get _opening => _openingThreadId != null;
 
   @override
   void initState() {
     super.initState();
     _subagents = _sorted(widget.initialSubagents);
     unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
   }
 
   List<T3SubagentSummary> _sorted(List<T3SubagentSummary> subagents) {
@@ -79,7 +86,7 @@ class _T3SubagentsSheetState extends State<T3SubagentsSheet> {
   }
 
   Future<void> _load() async {
-    if (_busy) return;
+    if (_loading || _opening) return;
     setState(() {
       _loading = true;
       _loadError = null;
@@ -98,7 +105,7 @@ class _T3SubagentsSheetState extends State<T3SubagentsSheet> {
   }
 
   Future<void> _openThread(String threadId) async {
-    if (_busy) return;
+    if (_opening) return;
     setState(() {
       _openingThreadId = threadId;
       _openError = null;
@@ -139,11 +146,29 @@ class _T3SubagentsSheetState extends State<T3SubagentsSheet> {
                   const Spacer(),
                   IconButton(
                     tooltip: 'Refresh',
-                    onPressed: _busy ? null : _load,
+                    onPressed: _loading || _opening ? null : _load,
                     icon: const Icon(Icons.refresh),
                   ),
                 ],
               ),
+              if (_subagents.isNotEmpty)
+                TextField(
+                  key: const Key('t3-subagents-search'),
+                  controller: _search,
+                  onChanged: (_) => setState(() {}),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    prefixIcon: const Icon(Icons.search),
+                    hintText: 'Filter subagents',
+                    suffixIcon: _search.text.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: 'Clear filter',
+                            icon: const Icon(Icons.clear),
+                            onPressed: () => setState(_search.clear),
+                          ),
+                  ),
+                ),
               if (_loading && _subagents.isNotEmpty)
                 const LinearProgressIndicator(minHeight: 2),
               if (_openError != null ||
@@ -182,7 +207,7 @@ class _T3SubagentsSheetState extends State<T3SubagentsSheet> {
             ),
             if (_loadError != null)
               TextButton(
-                onPressed: _busy ? null : _load,
+                onPressed: _loading || _opening ? null : _load,
                 child: const Text('Retry'),
               ),
           ],
@@ -193,10 +218,24 @@ class _T3SubagentsSheetState extends State<T3SubagentsSheet> {
 
   Widget _body(ColorScheme colors) {
     if (_subagents.isNotEmpty) {
+      final query = _search.text.trim().toLowerCase();
+      final filtered = query.isEmpty
+          ? _subagents
+          : _subagents.where((summary) {
+              return [
+                summary.title,
+                summary.model,
+                summary.providerInstanceId,
+                summary.status,
+                summary.threadId,
+              ].nonNulls.any((value) => value.toLowerCase().contains(query));
+            }).toList();
+      if (filtered.isEmpty) {
+        return const Center(child: Text('No matching subagents'));
+      }
       return ListView.builder(
-        itemCount: _subagents.length,
-        itemBuilder: (context, index) =>
-            _subagentCard(colors, _subagents[index]),
+        itemCount: filtered.length,
+        itemBuilder: (context, index) => _subagentCard(colors, filtered[index]),
       );
     }
     if (_loading) return const Center(child: CircularProgressIndicator());
@@ -210,7 +249,10 @@ class _T3SubagentsSheetState extends State<T3SubagentsSheet> {
                 liveRegion: true,
                 child: Text(error, style: TextStyle(color: colors.error)),
               ),
-              TextButton(onPressed: _load, child: const Text('Retry')),
+              TextButton(
+                onPressed: _loading || _opening ? null : _load,
+                child: const Text('Retry'),
+              ),
             ],
           ),
         ),
@@ -229,7 +271,7 @@ class _T3SubagentsSheetState extends State<T3SubagentsSheet> {
       key: ValueKey(summary.threadId),
       child: ListTile(
         selected: summary.threadId == widget.activeThreadId,
-        onTap: _busy ? null : () => _openThread(summary.threadId),
+        onTap: _opening ? null : () => _openThread(summary.threadId),
         leading: summary.isActive
             ? spinner
             : switch (summary.status) {

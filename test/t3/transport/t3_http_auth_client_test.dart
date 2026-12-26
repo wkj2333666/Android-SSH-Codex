@@ -251,6 +251,16 @@ void main() {
     });
   });
 
+  test('defaults the WebSocket URL to the Android app version', () {
+    final uri = client.buildRpcWebSocketUri(
+      base.replace(scheme: 'ws'),
+      wsTicket: 'rpc-ticket',
+    );
+
+    expect(t3AndroidClientAppVersion, '0.5.8');
+    expect(uri.queryParameters['clientAppVersion'], t3AndroidClientAppVersion);
+  });
+
   test('sends an encoded history URL and the protocol and bearer headers',
       () async {
     const threadId = 'thread/with+%?中';
