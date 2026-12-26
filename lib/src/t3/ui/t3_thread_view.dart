@@ -21,6 +21,7 @@ import 'widgets/t3_attachment_strip.dart';
 import 'widgets/t3_diff_sheet.dart';
 import 'widgets/t3_model_picker_sheet.dart';
 import 'widgets/t3_queue_panel.dart';
+import 'widgets/t3_subagents_sheet.dart';
 import 'widgets/t3_turn_item_tile.dart';
 
 typedef T3AttachmentPicker = Future<LocalAttachment?> Function(
@@ -485,6 +486,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
     T3TurnItem item,
     Map<String, T3RuntimeRequest> requests,
     T3ThreadShell? thread, {
+    Map<String, Object?>? subagentRecord,
     bool inActivityGroup = false,
   }) {
     final threadId = widget.threadId;
@@ -501,6 +503,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
     return T3TurnItemTile(
       key: ValueKey(item.id),
       item: item,
+      subagentRecord: subagentRecord,
       inActivityGroup: inActivityGroup,
       runtimeRequest: requests[requestId],
       onRespondApproval: connected
@@ -569,7 +572,9 @@ class _T3ThreadViewState extends State<T3ThreadView> {
       onOpenThread: connected
           ? (targetId) => unawaited(
                 _perform(
-                    'open thread', () => _controller.selectThread(targetId)),
+                  'open thread',
+                  () => _controller.openChildThread(targetId),
+                ),
               )
           : null,
       onImplementPlan: connected && selection != null
@@ -611,6 +616,9 @@ class _T3ThreadViewState extends State<T3ThreadView> {
     final requests = {
       for (final request in projection.runtimeRequests) request.id: request,
     };
+    final subagentsById = {
+      for (final record in projection.subagents) record['id'] as String: record,
+    };
     final rows = _timelineRows(items);
     final keys = [for (final row in rows) _timelineRowKey(row)];
     final indices = {
@@ -627,7 +635,15 @@ class _T3ThreadViewState extends State<T3ThreadView> {
           final rowIndex = rows.length - index - 1;
           final row = rows[rowIndex];
           if (T3TurnItemTile.groupedActivityLabel(row.first) == null) {
-            return _tile(row.single, requests, thread);
+            final item = row.single;
+            return _tile(
+              item,
+              requests,
+              thread,
+              subagentRecord: item is T3SubagentItem
+                  ? subagentsById[item.subagentId]
+                  : null,
+            );
           }
           return TimelineActivityPanel(
             key: keys[rowIndex],
@@ -872,6 +888,90 @@ class _T3ThreadViewState extends State<T3ThreadView> {
     );
   }
 
+  Future<void> _showSubagents(
+    String threadId,
+    List<T3SubagentSummary> subagents,
+  ) {
+    final controller = _controller;
+    return showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => T3SubagentsSheet(
+        initialSubagents: subagents,
+        activeThreadId: threadId,
+        loadSubagents: () => controller.loadSubagentsForThread(threadId),
+        onSelectThread: controller.openChildThread,
+      ),
+    );
+  }
+
+  Widget _parentBar() {
+    final colors = Theme.of(context).colorScheme;
+    final parentTitle =
+        _controller.parentThreadTitleForActive ?? 'parent thread';
+    return Material(
+      key: const Key('t3-subagent-parent-bar'),
+      color: colors.surfaceContainerHigh,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Row(
+          spacing: 8,
+          children: [
+            const Icon(Icons.subdirectory_arrow_left, size: 16),
+            const Text('Subagent'),
+            Flexible(
+              child: TextButton(
+                onPressed: () => _perform(
+                  'return to parent thread',
+                  _controller.navigateBackFromThread,
+                ),
+                child: Text(
+                  'Back to $parentTitle',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _activeSubagentsStrip(List<T3SubagentSummary> subagents) {
+    return SingleChildScrollView(
+      key: const Key('t3-active-subagents-strip'),
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Row(
+        spacing: 8,
+        children: [
+          for (final subagent in subagents)
+            ActionChip(
+              avatar: const SizedBox.square(
+                dimension: 14,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              label: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 220),
+                child: Text(
+                  subagent.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              onPressed: _controller.isConnected
+                  ? () => _perform(
+                        'open subagent',
+                        () => _controller.openChildThread(subagent.threadId),
+                      )
+                  : null,
+            ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final thread = widget.thread;
@@ -881,6 +981,12 @@ class _T3ThreadViewState extends State<T3ThreadView> {
     final run = state.activeRun;
     final activeRunningRun = run?.status == T3RunStatus.queued ? null : run;
     final threadId = widget.threadId;
+    final hasParent = _controller.canNavigateToParent;
+    final subagents = _controller.activeThreadSubagents;
+    final activeSubagents = [
+      for (final s in subagents)
+        if (s.isActive) s,
+    ];
     final changeModel = thread != null &&
             connected &&
             _controller.serverConfig != null &&
@@ -892,10 +998,15 @@ class _T3ThreadViewState extends State<T3ThreadView> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (hasParent) _parentBar(),
         _ThreadHeader(
           thread: thread,
           connected: connected,
           onBack: widget.onBack,
+          backTooltip:
+              hasParent ? 'Return to parent thread' : 'Back to threads',
+          activeSubagentCount: activeSubagents.length,
+          onShowSubagents: () => _showSubagents(threadId, subagents),
           onChangeModel: changeModel,
           hasActiveRun: run != null,
           onInterrupt: () => _perform(
@@ -920,6 +1031,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
           ),
         ),
         const Divider(height: 1),
+        if (activeSubagents.isNotEmpty) _activeSubagentsStrip(activeSubagents),
         if (_controller.activeThreadError != null)
           ListTile(
             title: Text(
@@ -931,7 +1043,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
               onPressed: connected
                   ? () => _perform(
                         'reload thread',
-                        () => _controller.selectThread(threadId),
+                        () => _controller.openChildThread(threadId),
                       )
                   : null,
               child: const Text('Retry'),
@@ -971,6 +1083,9 @@ class _ThreadHeader extends StatelessWidget {
     required this.thread,
     required this.connected,
     required this.onBack,
+    required this.backTooltip,
+    required this.activeSubagentCount,
+    required this.onShowSubagents,
     required this.onChangeModel,
     required this.hasActiveRun,
     required this.onInterrupt,
@@ -984,6 +1099,9 @@ class _ThreadHeader extends StatelessWidget {
   final T3ThreadShell? thread;
   final bool connected;
   final VoidCallback? onBack;
+  final String backTooltip;
+  final int activeSubagentCount;
+  final VoidCallback onShowSubagents;
   final VoidCallback? onChangeModel;
   final bool hasActiveRun;
   final VoidCallback onInterrupt;
@@ -1002,7 +1120,7 @@ class _ThreadHeader extends StatelessWidget {
         children: [
           if (onBack != null)
             IconButton(
-              tooltip: 'Back to threads',
+              tooltip: backTooltip,
               onPressed: onBack,
               icon: const Icon(Icons.arrow_back),
             ),
@@ -1024,6 +1142,15 @@ class _ThreadHeader extends StatelessWidget {
             tooltip: 'View diff',
             icon: const Icon(Icons.difference_outlined),
             onPressed: connected ? onViewDiff : null,
+          ),
+          IconButton(
+            tooltip: 'Subagents',
+            icon: Badge(
+              isLabelVisible: activeSubagentCount > 0,
+              label: Text('$activeSubagentCount'),
+              child: const Icon(Icons.hub_outlined),
+            ),
+            onPressed: connected ? onShowSubagents : null,
           ),
           PopupMenuButton<_ThreadAction>(
             tooltip: 'Thread actions',

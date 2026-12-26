@@ -64,6 +64,9 @@ final class T3RpcService {
   Future<Map<String, Object?>> getArchivedShellSnapshot() =>
       _request('orchestration.getArchivedShellSnapshot', {});
 
+  Future<Map<String, Object?>> getThreadFamily(String threadId) =>
+      _request('orchestration.getThreadFamily', {'threadId': threadId});
+
   Future<Map<String, Object?>> getFullThreadDiff({
     required String threadId,
     required int toTurnCount,

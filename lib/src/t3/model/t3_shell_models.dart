@@ -78,6 +78,9 @@ final class T3ThreadShell {
     this.pendingRequestCount = 0,
     this.unread = false,
     this.isListed = true,
+    this.parentThreadId,
+    this.rootThreadId,
+    this.relationshipToParent,
   });
 
   factory T3ThreadShell.fromJson(Map<String, Object?> json) {
@@ -134,37 +137,57 @@ final class T3ThreadShell {
     T3RunStatus? activeRunStatus,
     int pendingRequestCount = 0,
     bool unread = false,
-  }) =>
-      T3ThreadShell(
-        id: wire.id('id'),
-        projectId: wire.id('projectId'),
-        title: wire.required<String>('title'),
-        providerInstanceId: wire.id('providerInstanceId'),
-        modelSelection:
-            T3ModelSelection.fromJson(wire.object('modelSelection').json),
-        runtimeMode: T3RuntimeMode.fromWire(
-          wire.required<String>('runtimeMode'),
-          '${wire.path}.runtimeMode',
-        ),
-        interactionMode: T3InteractionMode.fromWire(
-          wire.required<String>('interactionMode'),
-          '${wire.path}.interactionMode',
-        ),
-        branch: wire.nullable<String>('branch'),
-        worktreePath: wire.nullable<String>('worktreePath'),
-        createdAt: wire.date('createdAt'),
-        updatedAt: wire.date('updatedAt'),
-        archivedAt: wire.nullableDate('archivedAt'),
-        pinnedAt: wire.nullableDate('pinnedAt', optional: true),
-        settledAt:
-            wire.nullableDate('settledAt', optional: wire.path == 'AppThread'),
-        activeRunStatus: activeRunStatus,
-        pendingRequestCount: pendingRequestCount,
-        unread: unread,
-        isListed: _isListedLineage(
-          wire.nullable<Map<String, Object?>>('lineage', optional: true),
-        ),
-      );
+  }) {
+    final lineage = wire.nullable<Map<String, Object?>>(
+      'lineage',
+      optional: true,
+    );
+    final lineageWire =
+        lineage == null ? null : T3Wire(lineage, '${wire.path}.lineage');
+    return T3ThreadShell(
+      id: wire.id('id'),
+      projectId: wire.id('projectId'),
+      title: wire.required<String>('title'),
+      providerInstanceId: wire.id('providerInstanceId'),
+      modelSelection: T3ModelSelection.fromJson(
+        wire.object('modelSelection').json,
+      ),
+      runtimeMode: T3RuntimeMode.fromWire(
+        wire.required<String>('runtimeMode'),
+        '${wire.path}.runtimeMode',
+      ),
+      interactionMode: T3InteractionMode.fromWire(
+        wire.required<String>('interactionMode'),
+        '${wire.path}.interactionMode',
+      ),
+      branch: wire.nullable<String>('branch'),
+      worktreePath: wire.nullable<String>('worktreePath'),
+      createdAt: wire.date('createdAt'),
+      updatedAt: wire.date('updatedAt'),
+      archivedAt: wire.nullableDate('archivedAt'),
+      pinnedAt: wire.nullableDate('pinnedAt', optional: true),
+      settledAt: wire.nullableDate(
+        'settledAt',
+        optional: wire.path == 'AppThread',
+      ),
+      activeRunStatus: activeRunStatus,
+      pendingRequestCount: pendingRequestCount,
+      unread: unread,
+      isListed: _isListedLineage(lineage),
+      parentThreadId: lineageWire?.nullable<String>(
+        'parentThreadId',
+        optional: true,
+      ),
+      rootThreadId: lineageWire?.nullable<String>(
+        'rootThreadId',
+        optional: true,
+      ),
+      relationshipToParent: lineageWire?.nullable<String>(
+        'relationshipToParent',
+        optional: true,
+      ),
+    );
+  }
 
   // Mirrors T3 Desktop's isListedThreadLineage.
   static bool _isListedLineage(Map<String, Object?>? lineage) =>
@@ -190,4 +213,9 @@ final class T3ThreadShell {
   final int pendingRequestCount;
   final bool unread;
   final bool isListed;
+  final String? parentThreadId;
+  final String? rootThreadId;
+  final String? relationshipToParent;
+
+  bool get isSubagent => relationshipToParent == 'subagent';
 }

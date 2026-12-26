@@ -15,6 +15,7 @@ import '../../tasks/message_attachments.dart';
 import '../../transport/file_download.dart';
 import '../../ports/port_forward.dart';
 import 'remote_port_link_scope.dart';
+import 't3_thread_link_scope.dart';
 
 typedef ExternalLinkOpener = Future<bool> Function(Uri uri);
 typedef MarkdownTextCopier = Future<void> Function(String text);
@@ -104,6 +105,18 @@ class MarkdownContent extends StatelessWidget {
         ),
       },
       onTapLink: (_, href, __) {
+        if (href != null && href.toLowerCase().startsWith('t3-thread://')) {
+          final scope = T3ThreadLinkScope.maybeOf(context);
+          if (scope != null) {
+            final target = parseT3ThreadUri(href);
+            if (target != null) {
+              unawaited(scope.onOpen(context, target));
+            } else {
+              _showLinkError(context, 'Invalid T3 thread link.');
+            }
+            return;
+          }
+        }
         final actions = RemoteFileActions.maybeOf(context);
         final path = href == null ? null : remoteFilePath(href, '/');
         if (href != null && actions != null && path != null) {

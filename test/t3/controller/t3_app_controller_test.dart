@@ -27,6 +27,7 @@ import 'package:android_ssh_codex/src/transport/download_queue.dart';
 import 'package:android_ssh_codex/src/transport/file_download.dart';
 import 'package:android_ssh_codex/src/transport/resumable_download.dart';
 import 'package:android_ssh_codex/src/transport/ssh_connector.dart';
+import 'package:android_ssh_codex/src/ui/widgets/t3_thread_link_scope.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart'
     show TargetPlatform, debugDefaultTargetPlatformOverride;
@@ -247,6 +248,199 @@ void main() {
     await c.disconnect();
     expect(c.draftTextForThread('thread-1'), '');
   });
+
+  _test(
+    'navigates back through child threads and falls back to shell lineage',
+    (h) async {
+      await h.connect();
+      final c = h.controller;
+      final socket = h.sockets.single;
+      const subscription = 'orchestration.subscribeThread';
+      socket.chunk('orchestration.subscribeShell', [
+        _shellSnapshot,
+        {
+          'kind': 'thread.updated',
+          'sequence': 9,
+          'location': 'active',
+          'thread': {
+            ..._subagentThread('child', 'thread-1'),
+            'latestVisibleMessage': {
+              'id': 'child-message',
+              'role': 'assistant',
+              'text': 'Review ready',
+              'updatedAt': timestamp,
+            },
+          },
+        },
+      ]);
+      await pumpEventQueue(times: 1);
+
+      await c.selectThread('thread-1');
+      await c.openChildThread('child');
+      await c.openChildThread('child');
+      expect(
+          socket.commands.single,
+          allOf(
+            containsPair('type', 'thread.visit'),
+            containsPair('threadId', 'child'),
+          ));
+      expect(c.parentThreadIdForActive, 'thread-1');
+      expect(c.parentThreadTitleForActive, 'Existing thread');
+      await c.openChildThread('grandchild');
+      expect(c.parentThreadIdForActive, 'child');
+
+      for (final target in ['child', 'thread-1', null]) {
+        await c.navigateBackFromThread();
+        expect(c.activeThreadId, target);
+        if (target != null) {
+          expect(socket.payload(subscription)['threadId'], target);
+        }
+      }
+      expect(c.canNavigateToParent, isFalse);
+
+      await c.selectThread('recent-thread');
+      await c.openChildThread('child');
+      expect(c.parentThreadIdForActive, 'recent-thread');
+      await c.selectThread('child');
+      expect(c.parentThreadIdForActive, 'thread-1');
+      await c.navigateBackFromThread();
+      expect(c.activeThreadId, 'thread-1');
+    },
+  );
+
+  _test('merges live shell subagents, projection records, and thread family', (
+    h,
+  ) async {
+    await h.connect();
+    final c = h.controller;
+    final socket = h.sockets.single;
+    final running = _subagentThread('running', 'thread-1', status: 'running');
+    final newer = {
+      ..._subagentThread('newer', 'thread-1'),
+      'updatedAt': '2026-12-03T07:45:00.000Z',
+    };
+    final archived = {
+      ..._subagentThread('archived-child', 'thread-1'),
+      'archivedAt': timestamp,
+      'updatedAt': '2026-12-01T07:45:00.000Z',
+    };
+    socket.chunk('orchestration.subscribeShell', [
+      _shellSnapshot,
+      for (final (index, thread) in [running, newer, archived].indexed)
+        {
+          'kind': 'thread.updated',
+          'sequence': 9 + index,
+          'location': thread['archivedAt'] == null ? 'active' : 'archive',
+          'thread': thread,
+        },
+    ]);
+    await pumpEventQueue(times: 1);
+    expect(c.activeSubagentsForParent('thread-1').map((thread) => thread.id), [
+      'running',
+      'newer',
+    ]);
+    expect(c.activeThreadSubagents, isEmpty);
+
+    await c.selectThread('thread-1');
+    final snapshot = _threadSnapshot('thread-1');
+    (snapshot['projection'] as Map<String, Object?>)['subagents'] = [
+      {
+        'id': 'subagent-1',
+        'threadId': 'thread-1',
+        'parentNodeId': 'parent-node',
+        'origin': 'app_owned',
+        'driver': 'codex',
+        'providerInstanceId': 'codex',
+        'prompt': 'Review the changes',
+        'childThreadId': 'running',
+        'title': 'Review',
+        'status': 'completed',
+        'result': 'Review result',
+      },
+      {
+        'id': 'subagent-2',
+        'threadId': 'thread-1',
+        'parentNodeId': 'parent-node',
+        'origin': 'app_owned',
+        'driver': 'codex',
+        'providerInstanceId': 'codex',
+        'prompt': 'Check the tests',
+        'childThreadId': 'freshly-spawned',
+        'status': 'queued',
+        'modelSelection': {'model': 'test-model'},
+      },
+    ];
+    socket.chunk('orchestration.subscribeThread', [snapshot]);
+    await pumpEventQueue(times: 1);
+
+    final live = c.activeThreadSubagents;
+    expect(live.map((summary) => summary.threadId), [
+      'running',
+      'freshly-spawned',
+      'newer',
+    ]);
+    expect(live.first.status, 'running');
+    expect(live.first.resultPreview, 'Review result');
+    expect(live[1].model, 'test-model');
+    expect(live[1].isActive, isTrue);
+
+    const familyTag = 'orchestration.getThreadFamily';
+    final loading = c.loadSubagentsForThread('thread-1');
+    expect(socket.payload(familyTag), {'threadId': 'thread-1'});
+    socket.succeed(
+      familyTag,
+      value: {
+        'threads': [
+          _thread('thread-1'),
+          _thread('unrelated'),
+          _subagentThread('running', 'thread-1'),
+          _subagentThread('descendant', 'running'),
+          archived,
+        ],
+      },
+    );
+    final family = await loading;
+    expect(family.map((summary) => summary.threadId), [
+      'running',
+      'freshly-spawned',
+      'newer',
+      'descendant',
+      'archived-child',
+    ]);
+    expect(family.first.status, 'running');
+    expect(family.first.resultPreview, 'Review result');
+  });
+
+  _test(
+    'preserves delegated thread IDs and rejects links to other environments',
+    (h) async {
+      await h.connect();
+      final c = h.controller;
+      final socket = h.sockets.single;
+      const id = 'thread:delegated-task:command%3Amcp%3A123';
+      await c.selectThread('thread-1');
+      await c.openThreadLink(
+        parseT3ThreadUri('t3-thread://v2/environment-1/$id')!,
+      );
+      expect(socket.payload('orchestration.subscribeThread')['threadId'], id);
+      expect(c.parentThreadIdForActive, 'thread-1');
+
+      await expectLater(
+        c.openThreadLink(
+          parseT3ThreadUri('t3-thread://v2/other-env/thread-x')!,
+        ),
+        throwsA(
+          isA<StateError>().having(
+            (error) => error.message,
+            'message',
+            'This thread link belongs to another T3 environment.',
+          ),
+        ),
+      );
+      expect(c.activeThreadId, id);
+      expect(c.isConnected, isTrue);
+    },
+  );
 
   _test('streams, clears, and isolates failures in prompt suggestions',
       (h) async {
@@ -2998,6 +3192,21 @@ Map<String, Object?> _thread(String id,
       'visibleItemCount': 0,
       if (pinned) 'pinnedAt': timestamp,
       if (recent) 'updatedAt': '2026-12-03T07:45:00.000Z',
+    };
+
+Map<String, Object?> _subagentThread(
+  String id,
+  String parentId, {
+  String status = 'idle',
+}) =>
+    {
+      ..._thread(id),
+      'status': status,
+      'lineage': {
+        'parentThreadId': parentId,
+        'rootThreadId': 'thread-1',
+        'relationshipToParent': 'subagent',
+      },
     };
 
 final _shellSnapshot = <String, Object?>{

@@ -10,6 +10,7 @@ import '../../ui/document_preview.dart';
 import '../../ui/preview_browser.dart';
 import '../../ui/widgets/remote_file_actions.dart';
 import '../../ui/widgets/remote_port_link_scope.dart';
+import '../../ui/widgets/t3_thread_link_scope.dart';
 import '../../ui/widgets/workspace_navigation.dart';
 import '../controller/t3_app_controller.dart';
 import 't3_hosts_view.dart';
@@ -297,24 +298,33 @@ class _T3AppState extends State<T3App> {
             return true;
           },
         ),
-        child: Scaffold(
-          appBar: wide
-              ? null
-              : AppBar(title: const Text('Remote T3'), actions: actions),
-          body: Row(
-            children: [
-              if (wide) ...[
-                navigation(desktopActions: actions),
-                const VerticalDivider(width: 1),
+        child: T3ThreadLinkScope(
+          onOpen: (context, target) async {
+            try {
+              await controller.openThreadLink(target);
+            } catch (error) {
+              _reportError('open thread link', error, controller);
+            }
+          },
+          child: Scaffold(
+            appBar: wide
+                ? null
+                : AppBar(title: const Text('Remote T3'), actions: actions),
+            body: Row(
+              children: [
+                if (wide) ...[
+                  navigation(desktopActions: actions),
+                  const VerticalDivider(width: 1),
+                ],
+                Expanded(key: ValueKey(_section), child: section),
               ],
-              Expanded(key: ValueKey(_section), child: section),
-            ],
+            ),
+            bottomNavigationBar: wide ||
+                    (_section == _T3Section.threads &&
+                        controller.activeThreadId != null)
+                ? null
+                : navigation(),
           ),
-          bottomNavigationBar: wide ||
-                  (_section == _T3Section.threads &&
-                      controller.activeThreadId != null)
-              ? null
-              : navigation(),
         ),
       ),
     );

@@ -24,6 +24,7 @@ import '../../transport/file_download.dart';
 import '../../transport/resumable_download.dart';
 import '../../transport/sftp_download_worker.dart';
 import '../../transport/ssh_connector.dart';
+import '../../ui/widgets/t3_thread_link_scope.dart';
 import '../model/t3_commands.dart';
 import '../model/t3_queue_commands.dart';
 import '../model/t3_server_config.dart';
@@ -40,6 +41,7 @@ import '../transport/t3_errors.dart';
 import '../transport/t3_http_auth_client.dart';
 import '../transport/t3_remote_discovery.dart';
 import '../transport/t3_tunnel_session.dart';
+import '../ui/widgets/t3_subagents_sheet.dart';
 
 enum T3ConnectionPhase { disconnected, connecting, connected, reconnecting }
 
@@ -237,6 +239,7 @@ final class T3AppController extends ChangeNotifier {
   T3ShellState _shellState = T3ShellState();
   bool _isShellStale = false;
   String? _activeThreadId;
+  final _threadBackStack = <String>[];
   T3ThreadStreamState _activeThreadState = const T3ThreadStreamState();
   Object? _activeThreadError;
   Object? _historyLoad;
@@ -259,6 +262,26 @@ final class T3AppController extends ChangeNotifier {
   bool get isShellStale => _isShellStale;
   bool get isRefreshingShell => _isShellStale && _session?.shell != null;
   String? get activeThreadId => _activeThreadId;
+
+  T3ThreadShell? threadById(String id) {
+    final projected = _activeThreadState.projection?.thread;
+    if (projected?.id == id) return projected;
+    return _shellState.threads[id] ?? _shellState.archivedThreads[id];
+  }
+
+  String? get parentThreadIdForActive {
+    if (_threadBackStack.isNotEmpty) return _threadBackStack.last;
+    final id = _activeThreadId;
+    return id == null ? null : threadById(id)?.parentThreadId;
+  }
+
+  String? get parentThreadTitleForActive {
+    final id = parentThreadIdForActive;
+    return id == null ? null : threadById(id)?.title;
+  }
+
+  bool get canNavigateToParent => parentThreadIdForActive != null;
+
   T3ThreadStreamState get activeThreadState => _activeThreadState;
   Object? get activeThreadError => _activeThreadError;
   bool get isLoadingOlderHistory => _historyLoad != null;
@@ -1262,9 +1285,197 @@ final class T3AppController extends ChangeNotifier {
     );
   }
 
+  List<T3ThreadShell> activeSubagentsForParent(String parentThreadId) =>
+      _shellState.threads.values
+          .where(
+            (thread) =>
+                thread.isSubagent &&
+                thread.archivedAt == null &&
+                thread.parentThreadId == parentThreadId,
+          )
+          .toList()
+        ..sort(
+          (a, b) => _compareSubagents(
+            a.activeRunStatus != null,
+            a.updatedAt,
+            b.activeRunStatus != null,
+            b.updatedAt,
+          ),
+        );
+
+  List<T3SubagentSummary> get activeThreadSubagents {
+    final threadId = _activeThreadId;
+    if (threadId == null) return const [];
+
+    final summaries = <String, T3SubagentSummary>{};
+    for (final record in _activeThreadState.projection?.subagents ?? const []) {
+      final childId = _nonBlank(record['childThreadId']);
+      if (childId == null) continue;
+      final status = record['status'] as String;
+      final updatedAt = record['updatedAt'];
+      final modelSelection = record['modelSelection'];
+      summaries[childId] = T3SubagentSummary(
+        threadId: childId,
+        title: _nonBlank(record['title']) ?? 'Subagent',
+        status: status,
+        isActive: const {
+          'preparing',
+          'queued',
+          'starting',
+          'running',
+          'waiting',
+          'pending',
+        }.contains(status),
+        providerInstanceId: record['providerInstanceId'] as String,
+        model: _nonBlank(record['model']) ??
+            (modelSelection is Map ? _nonBlank(modelSelection['model']) : null),
+        updatedAt: updatedAt is String ? DateTime.tryParse(updatedAt) : null,
+        resultPreview: _nonBlank(record['result']),
+      );
+    }
+    for (final thread in activeSubagentsForParent(threadId)) {
+      final shell = _shellSubagent(thread);
+      final projected = summaries[thread.id];
+      summaries[thread.id] = projected == null
+          ? shell
+          : _mergeSubagent(
+              projected,
+              shell,
+              activeStatus: thread.activeRunStatus?.wire,
+            );
+    }
+    return _sortedSubagents(summaries.values);
+  }
+
+  Future<List<T3SubagentSummary>> loadSubagentsForThread(
+    String threadId,
+  ) async {
+    final result = await _commandResult(
+      _requireConnection(),
+      (rpc) => rpc.getThreadFamily(threadId),
+    );
+    final family = T3Wire(
+      result,
+      'ThreadFamily',
+    ).objects('threads', (row) => T3ThreadShell.fromJson(row.json));
+    final summaries = {
+      for (final thread in family)
+        if (thread.id != threadId &&
+            (thread.isSubagent || thread.parentThreadId == threadId))
+          thread.id: _shellSubagent(thread),
+    };
+    if (_activeThreadId == threadId) {
+      for (final live in activeThreadSubagents) {
+        summaries[live.threadId] = _mergeSubagent(
+          live,
+          summaries[live.threadId],
+        );
+      }
+    }
+    return _sortedSubagents(summaries.values);
+  }
+
+  static String? _nonBlank(Object? value) =>
+      value is String && value.trim().isNotEmpty ? value : null;
+
+  static T3SubagentSummary _shellSubagent(T3ThreadShell thread) =>
+      T3SubagentSummary(
+        threadId: thread.id,
+        title: thread.title,
+        status: thread.activeRunStatus?.wire ?? 'idle',
+        isActive: thread.activeRunStatus != null,
+        providerInstanceId: thread.providerInstanceId,
+        model: thread.modelSelection.model,
+        updatedAt: thread.updatedAt,
+      );
+
+  static T3SubagentSummary _mergeSubagent(
+    T3SubagentSummary preferred,
+    T3SubagentSummary? fallback, {
+    String? activeStatus,
+  }) =>
+      T3SubagentSummary(
+        threadId: preferred.threadId,
+        title: preferred.title,
+        status: activeStatus ?? preferred.status,
+        isActive: activeStatus != null || preferred.isActive,
+        providerInstanceId: preferred.providerInstanceId,
+        model: preferred.model ?? fallback?.model,
+        updatedAt: preferred.updatedAt ?? fallback?.updatedAt,
+        resultPreview: preferred.resultPreview ?? fallback?.resultPreview,
+      );
+
+  static List<T3SubagentSummary> _sortedSubagents(
+    Iterable<T3SubagentSummary> summaries,
+  ) =>
+      summaries.toList()
+        ..sort(
+          (a, b) => _compareSubagents(
+              a.isActive, a.updatedAt, b.isActive, b.updatedAt),
+        );
+
+  static int _compareSubagents(
+    bool aActive,
+    DateTime? aUpdated,
+    bool bActive,
+    DateTime? bUpdated,
+  ) {
+    if (aActive != bActive) return aActive ? -1 : 1;
+    if (aUpdated == null) return bUpdated == null ? 0 : 1;
+    return bUpdated?.compareTo(aUpdated) ?? -1;
+  }
+
   Future<void> selectThread(String? threadId) async {
+    _requireConnection();
+    final hadBackStack = _threadBackStack.isNotEmpty;
+    _threadBackStack.clear();
+    if (threadId == _activeThreadId && _activeThreadError == null) {
+      if (hadBackStack) _changed();
+      return;
+    }
+    await _switchActiveThread(threadId);
+  }
+
+  Future<void> openChildThread(String childThreadId) async {
+    _requireConnection();
+    final current = _activeThreadId;
+    if (current == childThreadId && _activeThreadError == null) return;
+    if (current != null &&
+        current != childThreadId &&
+        (_threadBackStack.isEmpty || _threadBackStack.last != current)) {
+      _threadBackStack.add(current);
+    }
+    await _switchActiveThread(childThreadId);
+  }
+
+  Future<void> navigateBackFromThread() async {
+    final parentId = _threadBackStack.isNotEmpty
+        ? _threadBackStack.removeLast()
+        : parentThreadIdForActive;
+    if (parentId != null && isConnected) {
+      await _switchActiveThread(parentId);
+    } else {
+      clearActiveThread();
+    }
+  }
+
+  Future<void> openThreadLink(T3ThreadLinkTarget target) async {
+    _requireConnection();
+    final environmentId = environment?.environmentId;
+    if (target.environmentId != null &&
+        environmentId != null &&
+        target.environmentId != environmentId) {
+      throw StateError('This thread link belongs to another T3 environment.');
+    }
+    if (_activeThreadId != null && _activeThreadId != target.threadId) {
+      await openChildThread(target.threadId);
+    } else {
+      await selectThread(target.threadId);
+    }
+  }
+
+  Future<void> _switchActiveThread(String? threadId) async {
     final session = _requireConnection();
-    if (threadId == _activeThreadId && _activeThreadError == null) return;
     final revision = ++_threadRevision;
     final cancellation = _resetActiveThread(threadId);
     _changed();
@@ -1287,6 +1498,7 @@ final class T3AppController extends ChangeNotifier {
   }
 
   void clearActiveThread() {
+    _threadBackStack.clear();
     ++_threadRevision;
     unawaited(_resetActiveThread(null));
     _changed();
@@ -2001,6 +2213,7 @@ final class T3AppController extends ChangeNotifier {
   }
 
   void _resetProjections() {
+    _threadBackStack.clear();
     _assetLoader.clearCache();
     _resumeEnvironmentId = null;
     _shellState = T3ShellState();
