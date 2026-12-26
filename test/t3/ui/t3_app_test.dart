@@ -31,7 +31,9 @@ import 'package:android_ssh_codex/src/ui/widgets/workspace_pane.dart';
 import 'package:android_ssh_codex/src/ui/widgets/timeline_item.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart' show LogicalKeyboardKey, MethodCall;
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_math_fork/flutter_math.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
@@ -283,7 +285,9 @@ void main() {
     await server.mountWorkspace(tester);
     await server.openExistingThread(
       tester,
-      items: [_assistant('link', 1, '[W14](t3-thread://v2/env-1/$childId)')],
+      items: [
+        _assistant('link', 1, 'See [W14](t3-thread://v2/env-1/$childId).'),
+      ],
     );
 
     await _tapMarkdownLink(tester, 'W14');
@@ -298,6 +302,29 @@ void main() {
     await _tap(tester, 'Back to Codex thread');
     expect(server.socket.payload(_subscribeThread)['threadId'], 'thread-1');
     expect(find.byKey(const Key('t3-subagent-parent-bar')), findsNothing);
+  });
+
+  _testApp('opens the exact encoded thread ID from a message quick-open chip', (
+    tester,
+    server,
+  ) async {
+    const childId = 'thread:delegated-task:command%3Amcp%3A123';
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(tester, items: [
+      _assistant('link', 1, '[W14](t3-thread://v2/env-1/$childId)'),
+    ]);
+
+    await _tapFinder(
+      tester,
+      find.descendant(
+        of: find.byKey(const Key('t3-message-thread-links')),
+        matching: find.widgetWithText(ActionChip, 'W14'),
+      ),
+    );
+
+    expect(server.socket.payload(_subscribeThread)['threadId'], childId);
+    expect(find.byKey(const Key('t3-subagent-parent-bar')), findsOneWidget);
+    expect(find.text('Back to Codex thread'), findsOneWidget);
   });
 
   _testApp('reports cross-environment thread links and stays connected', (
@@ -418,6 +445,105 @@ void main() {
       expect(find.text('Back to Codex thread'), findsOneWidget);
     },
   );
+
+  _testApp('shows completed subagents in the header badge and thread strip', (
+    tester,
+    server,
+  ) async {
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(
+      tester,
+      snapshot: _threadSnapshot(subagents: [
+        {
+          'id': 'subagent-1',
+          'threadId': 'thread-1',
+          'parentNodeId': 'node-1',
+          'origin': 'app_owned',
+          'driver': 'codex',
+          'providerInstanceId': 'codex',
+          'childThreadId': 'completed',
+          'title': 'Completed review',
+          'prompt': 'Review the changes',
+          'status': 'completed',
+          'result': 'Review finished',
+        },
+      ]),
+    );
+
+    final badge = tester.widget<Badge>(find.descendant(
+      of: _iconButton('Subagents'),
+      matching: find.byType(Badge),
+    ));
+    expect(badge.isLabelVisible, isTrue);
+    expect((badge.label as Text).data, '1');
+
+    final strip = find.byKey(const Key('t3-active-subagents-strip'));
+    final completed = find.descendant(
+      of: strip,
+      matching: find.widgetWithText(ActionChip, 'Completed review'),
+    );
+    expect(
+        find.descendant(
+          of: completed,
+          matching: find.byIcon(Icons.check_circle_outline),
+        ),
+        findsOneWidget);
+    await _tapFinder(
+      tester,
+      find.descendant(
+        of: strip,
+        matching: find.widgetWithText(ActionChip, 'Subagents (1)'),
+      ),
+    );
+    final sheet = find.byType(T3SubagentsSheet);
+    expect(sheet, findsOneWidget);
+    expect(find.descendant(of: sheet, matching: find.text('Completed review')),
+        findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await _finishAnimations(tester);
+
+    await _tapFinder(tester, completed);
+    expect(server.socket.payload(_subscribeThread)['threadId'], 'completed');
+    expect(find.byKey(const Key('t3-subagent-parent-bar')), findsOneWidget);
+    expect(find.text('Back to Codex thread'), findsOneWidget);
+  });
+
+  _testApp('opens a completed subagent from the workspace thread menu', (
+    tester,
+    server,
+  ) async {
+    await server.mountWorkspace(tester);
+    final completed = _subagentThread('completed', 'Completed review');
+    server.socket.family = [completed];
+
+    await _tapFinder(
+      tester,
+      find.descendant(
+        of: find.byKey(const ValueKey('thread-1')),
+        matching: find.byTooltip('Thread actions'),
+      ),
+    );
+    await _tap(tester, 'Subagents');
+    final sheet = find.byType(T3SubagentsSheet);
+    expect(sheet, findsOneWidget);
+    expect(server.socket.payload(_threadFamily), {'threadId': 'thread-1'});
+
+    await _tapFinder(
+      tester,
+      find.descendant(of: sheet, matching: find.text('Completed review')),
+    );
+    expect(sheet, findsNothing);
+    expect(server.socket.payload(_subscribeThread)['threadId'], 'completed');
+
+    final snapshot =
+        _threadSnapshot(id: 'completed', title: 'Completed review');
+    (snapshot['projection'] as Map<String, Object?>)['thread'] = completed;
+    server.socket.chunk(_subscribeThread, [snapshot]);
+    await _finishAnimations(tester);
+    expect(find.byKey(const Key('t3-subagent-parent-bar')), findsOneWidget);
+    await _tap(tester, 'Back to Codex thread');
+    expect(server.socket.payload(_subscribeThread)['threadId'], 'thread-1');
+  });
 
   _testApp('steers, edits, cancels and resumes from the thread queue panel',
       (tester, server) async {
@@ -1100,7 +1226,13 @@ void main() {
     await _finishAnimations(tester);
     expect(
         find.text('Live command output', findRichText: true), findsOneWidget);
-    await _tap(tester, 'Review subagent');
+    await _tapFinder(
+      tester,
+      find.descendant(
+        of: find.byType(T3TurnItemTile),
+        matching: find.text('Review subagent'),
+      ),
+    );
     expect(socket.payload(_subscribeThread)['threadId'], 'thread-2');
   });
 
@@ -2043,13 +2175,31 @@ Future<void> _finishAnimations(WidgetTester tester) async {
 }
 
 Future<void> _tapMarkdownLink(WidgetTester tester, String label) {
-  final editor = tester.state<EditableTextState>(find.text(label));
-  final render = editor.renderEditable;
-  final box = render
-      .getBoxesForSelection(
-          TextSelection(baseOffset: 0, extentOffset: label.length))
-      .first;
-  return tester.tapAt(render.localToGlobal(box.toRect().center));
+  final paragraphs = find.descendant(
+    of: find.byType(MarkdownBody),
+    matching: find.byType(RichText),
+  );
+  final links = <(RenderParagraph, TextSelection)>[];
+  for (final element in paragraphs.evaluate()) {
+    final paragraph = element.renderObject! as RenderParagraph;
+    var offset = 0;
+    paragraph.text.visitChildren((span) {
+      final length = span is TextSpan ? span.text!.length : 1;
+      if (span is TextSpan && span.text == label && span.recognizer != null) {
+        links.add((
+          paragraph,
+          TextSelection(baseOffset: offset, extentOffset: offset + length),
+        ));
+      }
+      offset += length;
+      return true;
+    });
+  }
+  expect(links, hasLength(1),
+      reason: 'Expected one Markdown link for "$label"');
+  final (paragraph, selection) = links.single;
+  final box = paragraph.getBoxesForSelection(selection).first;
+  return tester.tapAt(paragraph.localToGlobal(box.toRect().center));
 }
 
 Future<void> _chooseAttachment(WidgetTester tester, String option) async {
@@ -2645,6 +2795,7 @@ Map<String, Object?> _threadSnapshot({
   bool queuedRun = false,
   List<Map<String, Object?>> items = const [],
   List<Map<String, Object?>> requests = const [],
+  List<Map<String, Object?>> subagents = const [],
 }) =>
     {
       'kind': 'snapshot',
@@ -2701,7 +2852,7 @@ Map<String, Object?> _threadSnapshot({
         'visibleTurnItems': items.map(_visible).toList(),
         'messages': [],
         'plans': [],
-        'subagents': [],
+        'subagents': subagents,
       },
     };
 

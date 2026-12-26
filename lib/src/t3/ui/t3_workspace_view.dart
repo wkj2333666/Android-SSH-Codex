@@ -16,6 +16,7 @@ import 'widgets/t3_archived_threads_sheet.dart';
 import 'widgets/t3_model_picker_sheet.dart';
 import 'widgets/t3_project_editor_dialog.dart';
 import 'widgets/t3_provider_badge.dart';
+import 'widgets/t3_subagents_sheet.dart';
 
 class T3WorkspaceView extends StatefulWidget {
   const T3WorkspaceView({
@@ -45,7 +46,16 @@ class T3WorkspaceView extends StatefulWidget {
 
 enum _T3ListMode { projects, threads }
 
-enum _ThreadAction { rename, pin, settle, markRead, fork, archive, delete }
+enum _ThreadAction {
+  subagents,
+  rename,
+  pin,
+  settle,
+  markRead,
+  fork,
+  archive,
+  delete,
+}
 
 enum _ProjectAction { create, rename, pin, archive, delete }
 
@@ -250,6 +260,29 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
 
   Future<void> _threadAction(_ThreadAction action, T3ThreadShell thread) =>
       switch (action) {
+        _ThreadAction.subagents => showModalBottomSheet<void>(
+            context: context,
+            isScrollControlled: true,
+            builder: (_) => T3SubagentsSheet(
+              initialSubagents: [
+                for (final child
+                    in _controller.activeSubagentsForParent(thread.id))
+                  T3SubagentSummary(
+                    threadId: child.id,
+                    title: child.title,
+                    status: child.activeRunStatus?.wire ?? 'idle',
+                    isActive: child.activeRunStatus != null,
+                    providerInstanceId: child.providerInstanceId,
+                    model: child.modelSelection.model,
+                    updatedAt: child.updatedAt,
+                  ),
+              ],
+              activeThreadId: _controller.activeThreadId,
+              loadSubagents: () =>
+                  _controller.loadSubagentsForThread(thread.id),
+              onSelectThread: _controller.selectThread,
+            ),
+          ),
         _ThreadAction.rename => _renameThread(thread),
         _ThreadAction.pin => _perform(
             thread.pinnedAt == null ? 'pin thread' : 'unpin thread',
@@ -734,6 +767,10 @@ class _ThreadRow extends StatelessWidget {
         enabled: onAction != null,
         onSelected: onAction,
         itemBuilder: (_) => [
+          const PopupMenuItem(
+            value: _ThreadAction.subagents,
+            child: Text('Subagents'),
+          ),
           const PopupMenuItem(
             value: _ThreadAction.rename,
             child: Text('Rename'),
