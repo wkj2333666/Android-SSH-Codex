@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import '../../../ui/preview_browser.dart';
 import '../../../ui/widgets/inline_attachment_image.dart';
 import '../../../ui/widgets/markdown_content.dart';
+import '../../../ui/widgets/t3_thread_link_scope.dart';
 import '../../../ui/widgets/timeline_item.dart';
 import '../../model/t3_thread_models.dart';
 import '../../model/t3_turn_item.dart';
@@ -147,37 +148,70 @@ class T3TurnItemTile extends StatelessWidget {
   }
 
   Widget _message(
+    BuildContext context,
     String text,
     List<Map<String, Object?>> attachments, {
     required bool user,
     bool streaming = false,
-  }) =>
-      TimelineMessageBubble(
-        user: user,
-        copyableText: text,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          spacing: 8,
-          children: [
-            if (text.isNotEmpty) MarkdownContent(text: text),
-            for (final attachment in attachments)
-              _MessageAttachment(
-                key: ValueKey((item.threadId, item.id, attachment['id'])),
-                attachment: attachment,
-                loadImage: loadAttachmentImage,
-              ),
-            if (streaming)
-              const LinearProgressIndicator(semanticsLabel: 'Streaming'),
-          ],
-        ),
-      );
+  }) {
+    final threadLinks = text.isEmpty
+        ? const <T3MarkdownThreadLink>[]
+        : extractT3ThreadLinks(text);
+    final threadLinkScope =
+        threadLinks.isEmpty ? null : T3ThreadLinkScope.maybeOf(context);
+    return TimelineMessageBubble(
+      user: user,
+      copyableText: text,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: 8,
+        children: [
+          if (text.isNotEmpty)
+            SelectionArea(
+              child: MarkdownContent(text: text, selectable: false),
+            ),
+          if (threadLinkScope != null)
+            Wrap(
+              key: const Key('t3-message-thread-links'),
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final link in threadLinks)
+                  ActionChip(
+                    avatar: const Icon(Icons.hub_outlined, size: 16),
+                    label: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 260),
+                      child: Text(
+                        link.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    onPressed: () =>
+                        unawaited(threadLinkScope.onOpen(context, link.target)),
+                  ),
+              ],
+            ),
+          for (final attachment in attachments)
+            _MessageAttachment(
+              key: ValueKey((item.threadId, item.id, attachment['id'])),
+              attachment: attachment,
+              loadImage: loadAttachmentImage,
+            ),
+          if (streaming)
+            const LinearProgressIndicator(semanticsLabel: 'Streaming'),
+        ],
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final item = this.item;
     return switch (item) {
       T3UserMessageItem(:final text, :final attachments) => _message(
+          context,
           text,
           attachments,
           user: true,
@@ -187,7 +221,7 @@ class T3TurnItemTile extends StatelessWidget {
         :final attachments,
         :final streaming,
       ) =>
-        _message(text, attachments, user: false, streaming: streaming),
+        _message(context, text, attachments, user: false, streaming: streaming),
       T3ProposedPlanItem() => _T3PlanCard(
           key: ValueKey((item.threadId, item.planId)),
           item: item,
@@ -756,76 +790,92 @@ class _T3SubagentCardState extends State<_T3SubagentCard> {
             onTap: openThread,
             child: Padding(
               padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
-              child: Row(
-                spacing: 8,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: 4,
                 children: [
-                  if (isActive)
-                    const SizedBox.square(
-                      dimension: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  else
-                    Icon(
-                      switch (item.status) {
-                        'completed' => Icons.check_circle_outline,
-                        'failed' => Icons.error_outline,
-                        'interrupted' ||
-                        'cancelled' =>
-                          Icons.stop_circle_outlined,
-                        _ => Icons.hub_outlined,
-                      },
-                      size: 18,
-                      color: item.status == 'failed'
-                          ? theme.colorScheme.error
-                          : null,
-                    ),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          title,
-                          style: theme.textTheme.titleSmall,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
+                  Row(
+                    spacing: 8,
+                    children: [
+                      if (isActive)
+                        const SizedBox.square(
+                          dimension: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      else
+                        Icon(
+                          switch (item.status) {
+                            'completed' => Icons.check_circle_outline,
+                            'failed' => Icons.error_outline,
+                            'interrupted' ||
+                            'cancelled' =>
+                              Icons.stop_circle_outlined,
+                            _ => Icons.hub_outlined,
+                          },
+                          size: 18,
+                          color: item.status == 'failed'
+                              ? theme.colorScheme.error
+                              : null,
                         ),
-                        Wrap(
-                          spacing: 6,
-                          crossAxisAlignment: WrapCrossAlignment.center,
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            T3ProviderBadge(
-                              providerInstanceId: item.providerInstanceId,
+                            Text(
+                              title,
+                              style: theme.textTheme.titleSmall,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
                             ),
-                            Text(item.status, style: theme.textTheme.bodySmall),
+                            Wrap(
+                              spacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                T3ProviderBadge(
+                                  providerInstanceId: item.providerInstanceId,
+                                ),
+                                Text(
+                                  item.status,
+                                  style: theme.textTheme.bodySmall,
+                                ),
+                              ],
+                            ),
                           ],
                         ),
-                      ],
-                    ),
+                      ),
+                      if (openThread != null)
+                        const Tooltip(
+                          message: 'Open child thread',
+                          child: Icon(Icons.chevron_right),
+                        ),
+                    ],
                   ),
-                  if (openThread != null)
-                    const Tooltip(
-                      message: 'Open child thread',
-                      child: Icon(Icons.chevron_right),
+                  if (!_expanded && preview != null)
+                    Text(
+                      preview,
+                      style: theme.textTheme.bodySmall,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                     ),
                 ],
               ),
             ),
           ),
-          if (!_expanded && preview != null)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: Text(
-                preview,
-                style: theme.textTheme.bodySmall,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 4),
-            child: TextButton(
-              onPressed: () => setState(() => _expanded = !_expanded),
-              child: Text(_expanded ? 'Hide details' : 'Show details'),
+            child: Row(
+              children: [
+                TextButton(
+                  onPressed: () => setState(() => _expanded = !_expanded),
+                  child: Text(_expanded ? 'Hide details' : 'Show details'),
+                ),
+                if (openThread != null)
+                  TextButton.icon(
+                    onPressed: openThread,
+                    icon: const Icon(Icons.open_in_new, size: 16),
+                    label: const Text('Open'),
+                  ),
+              ],
             ),
           ),
           if (_expanded)
@@ -843,12 +893,6 @@ class _T3SubagentCardState extends State<_T3SubagentCard> {
                     if (prompt.trim().isNotEmpty) SelectableText(prompt),
                     if (progress != null) SelectableText(progress),
                     if (result != null) SelectableText(result),
-                    if (openThread != null)
-                      TextButton.icon(
-                        onPressed: openThread,
-                        icon: const Icon(Icons.open_in_new),
-                        label: const Text('Open child thread'),
-                      ),
                   ],
                 ),
               ),
@@ -895,7 +939,10 @@ class _T3PlanCardState extends State<_T3PlanCard> {
   Widget build(BuildContext context) => _DetailCard(
         title: widget.item.title ?? 'Proposed plan',
         children: [
-          MarkdownContent(text: widget.item.markdown),
+          SelectionArea(
+            child:
+                MarkdownContent(text: widget.item.markdown, selectable: false),
+          ),
           if (widget.item.streaming)
             const LinearProgressIndicator(semanticsLabel: 'Streaming')
           else if (widget.onImplement != null) ...[
