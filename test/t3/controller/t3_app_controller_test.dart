@@ -16,12 +16,14 @@ import 'package:android_ssh_codex/src/profiles/profile_store.dart';
 import 'package:android_ssh_codex/src/profiles/secure_key_value_store.dart';
 import 'package:android_ssh_codex/src/t3/controller/t3_app_controller.dart';
 import 'package:android_ssh_codex/src/t3/model/t3_server_config.dart';
+import 'package:android_ssh_codex/src/t3/model/t3_shell_models.dart';
 import 'package:android_ssh_codex/src/t3/model/t3_thread_models.dart';
 import 'package:android_ssh_codex/src/t3/rpc/t3_rpc_errors.dart';
 import 'package:android_ssh_codex/src/t3/transport/t3_asset_loader.dart';
 import 'package:android_ssh_codex/src/t3/transport/t3_attachment_uploader.dart';
 import 'package:android_ssh_codex/src/t3/transport/t3_errors.dart';
 import 'package:android_ssh_codex/src/t3/transport/t3_http_auth_client.dart';
+import 'package:android_ssh_codex/src/t3/transport/t3_thread_notifications.dart';
 import 'package:android_ssh_codex/src/transport/connection_setup.dart';
 import 'package:android_ssh_codex/src/transport/download_queue.dart';
 import 'package:android_ssh_codex/src/transport/file_download.dart';
@@ -42,6 +44,251 @@ import '../state/t3_shell_reducer_test.dart' show appThread;
 
 void main() {
   _ControllerTestBinding();
+
+  _test(
+    'notifies for live shell changes and dismisses read or opened threads',
+    (h) async {
+      await h.connect();
+      final socket = h.sockets.single;
+      const shell = 'orchestration.subscribeShell';
+      const completed = {
+        'status': 'completed',
+        'latestRunCompletedAt': timestamp,
+        'lastVisitedAt': '2026-12-02T07:00:00.000Z',
+      };
+      socket.chunk(shell, [
+        {
+          'kind': 'snapshot',
+          'snapshot': {
+            'schemaVersion': 2,
+            'snapshotSequence': 8,
+            'projects': [],
+            'threads': [
+              {..._thread('already-done'), ...completed},
+              _thread('completed'),
+              _thread('approval'),
+              _thread('failed'),
+              _subagentThread('child', 'approval'),
+            ],
+            'archivedThreads': [],
+          },
+        },
+        {'kind': 'synchronized'},
+      ]);
+      await pumpEventQueue(times: 1);
+      expect(h.notifications.shown, isEmpty);
+      expect(
+        h.controller.threadById('already-done')?.displayStatus,
+        T3ThreadDisplayStatus.done,
+      );
+
+      socket.chunk(shell, [
+        _shellThreadUpdate(9, {..._thread('completed'), ...completed}),
+        _shellThreadUpdate(10, {
+          ..._thread('approval'),
+          'pendingRuntimeRequest': _notificationRequest('req-1', 'approval'),
+        }),
+        _shellThreadUpdate(11, {
+          ..._subagentThread('child', 'approval'),
+          'pendingRuntimeRequest': _notificationRequest('req-2', 'user_input'),
+        }),
+        _shellThreadUpdate(12, {
+          ..._thread('failed'),
+          'status': 'failed',
+          'latestRunStartedAt': timestamp,
+        }),
+      ]);
+      await pumpEventQueue(times: 1);
+      expect(
+        h.notifications.shown.map((event) => (event.threadId, event.kind)),
+        [
+          ('completed', T3NotificationKind.completed),
+          ('approval', T3NotificationKind.approval),
+          ('child', T3NotificationKind.userInput),
+          ('failed', T3NotificationKind.failed),
+        ],
+      );
+      expect(h.notifications.cancelled, isEmpty);
+
+      await h.controller.selectThread('approval');
+      socket.chunk(shell, [
+        _shellThreadUpdate(13, {
+          ..._thread('completed'),
+          ...completed,
+          'lastVisitedAt': '2026-12-02T08:00:00.000Z',
+        }),
+      ]);
+      await pumpEventQueue(times: 1);
+      expect(h.notifications.cancelled, ['approval', 'completed']);
+    },
+  );
+
+  _test(
+    'active thread alerts are shown in the background and clear on resume',
+    (h) async {
+      const shell = 'orchestration.subscribeShell';
+      const thread = 'orchestration.subscribeThread';
+      const id = 'thread-1';
+      final c = h.controller;
+      await h.connect();
+      final socket = h.sockets.single;
+      socket.chunk(shell, [
+        _shellSnapshot,
+        {'kind': 'synchronized'},
+      ]);
+      await pumpEventQueue(times: 1);
+      await c.selectThread(id);
+      expect(h.notifications.cancelled, [id]);
+      h.notifications.cancelled.clear();
+
+      socket.chunk(thread, [_threadSnapshot(id)]);
+      socket.chunk(shell, [
+        _shellThreadUpdate(9, {
+          ..._thread(id),
+          'pendingRuntimeRequest': _notificationRequest('req-1', 'approval'),
+        }),
+      ]);
+      await pumpEventQueue(times: 1);
+      expect(h.notifications.shown, isEmpty);
+
+      c.enterBackground();
+      socket.chunk(shell, [
+        _shellThreadUpdate(10, {
+          ..._thread(id),
+          'pendingRuntimeRequest': _notificationRequest('req-2', 'user_input'),
+        }),
+      ]);
+      socket.chunk(thread, [
+        {
+          ..._turnUpdate,
+          'event': {
+            'id': 'event-12',
+            'threadId': id,
+            'type': 'turn-item.updated',
+            'occurredAt': timestamp,
+            'payload': {
+              ...turnItem('secret_request', id: 'credential'),
+              'label': 'Credential',
+              'reason': 'Connect an account',
+              'secretStatus': 'pending',
+            },
+          },
+        },
+      ]);
+      socket.chunk(shell, [
+        _shellThreadUpdate(11, {..._thread(id), 'status': 'running'}),
+      ]);
+      await pumpEventQueue(times: 1);
+      expect(
+        h.notifications.shown.map((event) => (event.threadId, event.kind)),
+        [
+          (id, T3NotificationKind.userInput),
+          (id, T3NotificationKind.secretRequest),
+        ],
+      );
+      expect(h.notifications.cancelled, isEmpty);
+
+      final probe = c.restoreForegroundConnection();
+      await pumpEventQueue(times: 1);
+      expect(h.notifications.cancelled, [id]);
+      socket.succeed('server.probe', value: {});
+      await probe;
+    },
+  );
+
+  _test('notification failures leave the SSH and WebSocket session usable', (
+    h,
+  ) async {
+    final failures = <Map<String, Object?>>[];
+    h.notifications.fail = true;
+    await Diagnostics.relayWhile(
+      (event, fields) {
+        if (event == 't3.notificationFailed') failures.add(fields);
+      },
+      () async {
+        await h.connect();
+        final socket = h.sockets.single;
+        socket.chunk('orchestration.subscribeShell', [
+          _shellSnapshot,
+          {'kind': 'synchronized'},
+          _shellThreadUpdate(9, {
+            ..._thread('thread-1'),
+            'pendingRuntimeRequest': _notificationRequest('req-1', 'approval'),
+          }),
+        ]);
+        await pumpEventQueue(times: 1);
+        expect(failures, [containsPair('errorType', 'StateError')]);
+        await h.controller.selectThread('thread-1');
+        await pumpEventQueue(times: 1);
+        expect(failures, hasLength(2));
+        expect(h.controller.isConnected, isTrue);
+        expect(h.ssh.single.closeCalls, 0);
+        expect(socket.closeCalls, 0);
+        expect(
+          socket.payload('orchestration.subscribeThread')['threadId'],
+          'thread-1',
+        );
+      },
+    );
+  });
+
+  _test('opens a notification immediately with a connected session', (h) async {
+    await h.connect();
+    await h.controller.openThreadFromNotification('recent-thread');
+    await h.controller.openThreadFromNotification('  ');
+    expect(h.controller.activeThreadId, 'recent-thread');
+    expect(
+      h.sockets.single.payload('orchestration.subscribeThread')['threadId'],
+      'recent-thread',
+    );
+    expect(h.notifications.cancelled, ['recent-thread']);
+  });
+
+  _test('opens a buffered notification after the first full shell snapshot', (
+    h,
+  ) async {
+    final c = h.controller;
+    const shell = 'orchestration.subscribeShell';
+    await c.openThreadFromNotification('pinned-thread');
+    await h.connect();
+    final socket = h.sockets.single;
+    socket.chunk(shell, [_shellEnrichment]);
+    await pumpEventQueue(times: 1);
+    expect(c.activeThreadId, isNull);
+
+    socket.chunk(shell, [_shellSnapshot]);
+    await pumpEventQueue(times: 1);
+    expect(c.activeThreadId, 'pinned-thread');
+    expect(
+      socket.payload('orchestration.subscribeThread')['threadId'],
+      'pinned-thread',
+    );
+    expect(h.notifications.cancelled, ['pinned-thread']);
+  });
+
+  _test(
+    'opens a buffered notification when the snapshot arrives during setup',
+    (h) async {
+      final c = h.controller;
+      var snapshotDuringSetup = false;
+      c.addListener(() {
+        if (c.phase == T3ConnectionPhase.connecting &&
+            c.shellState.snapshotSequence == 8) {
+          snapshotDuringSetup = true;
+        }
+      });
+      h.initialShellSnapshot = _shellSnapshot;
+      await c.openThreadFromNotification('pinned-thread');
+      await h.connect();
+      await pumpEventQueue(times: 1);
+      expect(snapshotDuringSetup, isTrue);
+      expect(c.activeThreadId, 'pinned-thread');
+      expect(
+        h.sockets.single.payload('orchestration.subscribeThread')['threadId'],
+        'pinned-thread',
+      );
+    },
+  );
 
   _test('foreground checks keep-alive and preserves a healthy session',
       (h) async {
@@ -2782,6 +3029,7 @@ final class _Harness {
       store: store,
       keepAlive: keepAlive,
       assetLoader: assetLoader,
+      notifications: notifications,
       idGenerator: () => 'id-${++ids}',
       clock: () => now,
       sshConnect: _connect,
@@ -2831,7 +3079,8 @@ final class _Harness {
       webSocketOpener: (uri) {
         events.add('websocket');
         wsUri = uri;
-        final socket = _Socket(events, config, initialShellError);
+        final socket = _Socket(events, config, initialShellError,
+            initialShellSnapshot: initialShellSnapshot);
         sockets.add(socket);
         return socket;
       },
@@ -2874,6 +3123,7 @@ final class _Harness {
   final historyRequests = <(String, String, String?)>[];
   late final keepAlive = _KeepAlive(events);
   final assetLoader = T3AssetLoader();
+  final notifications = _Notifications();
   late final T3AppController controller;
   late Uri wsUri;
   Future<T3Tunnel>? pendingTunnel;
@@ -2882,6 +3132,7 @@ final class _Harness {
   Object? descriptorError;
   Map<String, Object?> config = _config;
   Map<String, Object?>? initialShellError;
+  Map<String, Object?>? initialShellSnapshot;
   bool remoteRunning = true;
   int starts = 0;
   int pairings = 0;
@@ -3102,11 +3353,32 @@ final class _Ssh extends Fake implements SSHClient {
   }
 }
 
+final class _Notifications extends T3ThreadNotifications {
+  final shown = <T3ThreadNotificationEvent>[];
+  final cancelled = <String>[];
+  bool fail = false;
+
+  @override
+  Future<bool> show(T3ThreadNotificationEvent event) {
+    if (fail) throw StateError('Notification delivery failed');
+    shown.add(event);
+    return Future.value(true);
+  }
+
+  @override
+  Future<void> cancel(String threadId) async {
+    if (fail) throw StateError('Notification cancellation failed');
+    cancelled.add(threadId);
+  }
+}
+
 final class _Socket extends Fake implements WebSocketChannel {
-  _Socket(this.events, this.config, this.initialShellError);
+  _Socket(this.events, this.config, this.initialShellError,
+      {this.initialShellSnapshot});
   final List<String> events;
   final Map<String, Object?> config;
   final Map<String, Object?>? initialShellError;
+  final Map<String, Object?>? initialShellSnapshot;
   final _incoming = StreamController<Object?>();
   final sent = <Map<String, Object?>>[];
   int closeCalls = 0;
@@ -3174,6 +3446,9 @@ final class _Sink extends Fake implements WebSocketSink {
       if (socket.initialShellError case final error?) {
         socket.fail(tag, error);
         return;
+      }
+      if (socket.initialShellSnapshot case final snapshot?) {
+        socket.chunk(tag, [snapshot]);
       }
     }
     final result = switch (tag) {
@@ -3255,6 +3530,23 @@ Map<String, Object?> _subagentThread(
         'rootThreadId': 'thread-1',
         'relationshipToParent': 'subagent',
       },
+    };
+
+Map<String, Object?> _shellThreadUpdate(
+  int sequence,
+  Map<String, Object?> thread,
+) =>
+    {
+      'kind': 'thread.updated',
+      'sequence': sequence,
+      'location': 'active',
+      'thread': thread,
+    };
+
+Map<String, Object?> _notificationRequest(String id, String kind) => {
+      'id': id,
+      'kind': kind,
+      'createdAt': timestamp,
     };
 
 final _shellSnapshot = <String, Object?>{

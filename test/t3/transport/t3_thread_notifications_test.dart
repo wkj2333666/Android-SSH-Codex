@@ -356,23 +356,24 @@ void main() {
           handoff,
           resolvedLink,
         ]);
-        List<T3ThreadNotificationEvent> detect(
+        ({List<T3ThreadNotificationEvent> notify, List<String> cancelThreadIds})
+            detect(
           T3ThreadStreamState before,
           T3ThreadStreamState after, {
           bool inBackground = true,
         }) =>
-            detector.onActiveThreadTransition(
-              previous: before,
-              next: after,
-              inBackground: inBackground,
-            );
+                detector.onActiveThreadTransition(
+                  previous: before,
+                  next: after,
+                  inBackground: inBackground,
+                );
 
-        expect(detect(previous, next, inBackground: false), isEmpty);
-        expect(detect(const T3ThreadStreamState(), next), isEmpty);
-        expect(detect(previous, const T3ThreadStreamState()), isEmpty);
-        expect(detect(_projection([], id: 'other'), next), isEmpty);
-        expect(detect(next, next), isEmpty);
-        expect(detect(previous, next), [
+        expect(detect(previous, next, inBackground: false).notify, isEmpty);
+        expect(detect(const T3ThreadStreamState(), next).notify, isEmpty);
+        expect(detect(previous, const T3ThreadStreamState()).notify, isEmpty);
+        expect(detect(_projection([], id: 'other'), next).notify, isEmpty);
+        expect(detect(next, next).notify, isEmpty);
+        expect(detect(previous, next).notify, [
           _event(
             T3NotificationKind.secretRequest,
             'Input needed',
@@ -382,10 +383,43 @@ void main() {
           _event(T3NotificationKind.linkRequest, 'Action needed'),
           _event(T3NotificationKind.handoffRequest, 'Action needed'),
         ]);
-        expect(detect(previous, next), isEmpty);
+        expect(detect(previous, next).notify, isEmpty);
+        expect(detect(next, _projection([feedback])).cancelThreadIds, isEmpty);
         expect(transition(running, _shell([])).cancelThreadIds, [_threadId]);
       },
     );
+
+    test('keeps a background secret alert until the request is answered', () {
+      final approval = _shell([_thread(_request('approval-1', 'approval'))]);
+      expect(
+        transition(running, approval).notify.single.kind,
+        T3NotificationKind.approval,
+      );
+
+      final fields = {'label': 'Credential', 'reason': 'Connect an account'};
+      final pending = _projection([
+        _item('secret_request', {...fields, 'secretStatus': 'pending'}),
+      ]);
+      final shown = detector.onActiveThreadTransition(
+        previous: _projection([]),
+        next: pending,
+        inBackground: true,
+      );
+      expect(shown.notify.single.kind, T3NotificationKind.secretRequest);
+      expect(transition(approval, running).cancelThreadIds, isEmpty);
+      expect(transition(running, running).cancelThreadIds, isEmpty);
+
+      final answered = detector.onActiveThreadTransition(
+        previous: pending,
+        next: _projection([
+          _item('secret_request', {...fields, 'secretStatus': 'saved'}),
+        ]),
+        inBackground: true,
+      );
+      expect(answered.notify, isEmpty);
+      expect(answered.cancelThreadIds, [_threadId]);
+      expect(transition(running, _shell([])).cancelThreadIds, isEmpty);
+    });
   });
 
   group('T3ThreadNotifications', () {

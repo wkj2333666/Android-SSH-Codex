@@ -102,7 +102,8 @@ class T3ThreadNotifications {
 
 class T3NotificationDetector {
   final _notifiedKeys = <String, Set<String>>{};
-  final _activeNotifications = <String>{};
+  final _activeShellNotifications = <String>{};
+  final _activeItemNotifications = <String>{};
 
   ({List<T3ThreadNotificationEvent> notify, List<String> cancelThreadIds})
       onShellTransition({
@@ -112,14 +113,21 @@ class T3NotificationDetector {
     required bool inBackground,
   }) {
     final cancelThreadIds = <String>[];
-    for (final id in _activeNotifications.toList()) {
+    // Android shares a single notification slot between both sources.
+    for (final id in {
+      ..._activeShellNotifications,
+      ..._activeItemNotifications,
+    }) {
       final thread = next.threads[id];
-      if (thread == null ||
-          (!thread.unread &&
-              !thread.hasUnreadFailure &&
-              thread.pendingRequestId == null)) {
+      if (thread == null) {
+        markDismissed(id);
         cancelThreadIds.add(id);
-        _activeNotifications.remove(id);
+      } else if (!thread.unread &&
+          !thread.hasUnreadFailure &&
+          thread.pendingRequestId == null &&
+          _activeShellNotifications.remove(id) &&
+          !_activeItemNotifications.contains(id)) {
+        cancelThreadIds.add(id);
       }
     }
     if (!previous.isSynchronized || !next.isSynchronized) {
@@ -173,24 +181,26 @@ class T3NotificationDetector {
             body: thread.title,
           ),
         );
-        _activeNotifications.add(thread.id);
+        _activeShellNotifications.add(thread.id);
       }
     }
     return (notify: notify, cancelThreadIds: cancelThreadIds);
   }
 
-  List<T3ThreadNotificationEvent> onActiveThreadTransition({
+  ({List<T3ThreadNotificationEvent> notify, List<String> cancelThreadIds})
+      onActiveThreadTransition({
     required T3ThreadStreamState previous,
     required T3ThreadStreamState next,
     required bool inBackground,
   }) {
     final before = previous.projection;
     final after = next.projection;
-    if (!inBackground ||
-        before == null ||
+    if (before == null ||
         after == null ||
-        before.thread.id != after.thread.id) {
-      return const [];
+        before.thread.id != after.thread.id ||
+        (!inBackground &&
+            !_activeItemNotifications.contains(after.thread.id))) {
+      return (notify: const [], cancelThreadIds: const []);
     }
 
     final thread = after.thread;
@@ -199,10 +209,16 @@ class T3NotificationDetector {
         if (_pendingKind(item) != null) item.id,
     };
     final notify = <T3ThreadNotificationEvent>[];
+    var hasPending = false;
     for (final item in after.turnItems) {
-      if (previouslyPending.contains(item.id)) continue;
       final kind = _pendingKind(item);
-      if (kind == null || !_recordKey(thread.id, 'item:${item.id}')) continue;
+      if (kind == null) continue;
+      hasPending = true;
+      if (!inBackground ||
+          previouslyPending.contains(item.id) ||
+          !_recordKey(thread.id, 'item:${item.id}')) {
+        continue;
+      }
 
       notify.add(
         T3ThreadNotificationEvent(
@@ -219,9 +235,12 @@ class T3NotificationDetector {
               : thread.title,
         ),
       );
-      _activeNotifications.add(thread.id);
+      _activeItemNotifications.add(thread.id);
     }
-    return notify;
+    final cancel = !hasPending &&
+        _activeItemNotifications.remove(thread.id) &&
+        !_activeShellNotifications.contains(thread.id);
+    return (notify: notify, cancelThreadIds: cancel ? [thread.id] : const []);
   }
 
   static T3NotificationKind? _pendingKind(T3TurnItem item) => switch (item) {
@@ -239,10 +258,14 @@ class T3NotificationDetector {
   bool _recordKey(String threadId, String key) =>
       _notifiedKeys.putIfAbsent(threadId, () => {}).add(key);
 
-  void markDismissed(String threadId) => _activeNotifications.remove(threadId);
+  void markDismissed(String threadId) {
+    _activeShellNotifications.remove(threadId);
+    _activeItemNotifications.remove(threadId);
+  }
 
   void reset() {
     _notifiedKeys.clear();
-    _activeNotifications.clear();
+    _activeShellNotifications.clear();
+    _activeItemNotifications.clear();
   }
 }
