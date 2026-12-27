@@ -62,6 +62,52 @@ void main() {
     }
   });
 
+  test('extracts T3 links in first-seen order with their exact IDs', () {
+    final links = extractT3ThreadLinks(
+      [
+        '[First]($v2Link)',
+        '[Second](T3-THREAD://v2/env-2/$threadId)',
+        '[Duplicate]($v2Link?source=chat#fragment)',
+        '[Legacy](t3-thread://$threadId)',
+        '[   ](t3-thread://thread-2)',
+      ].join('\n'),
+    );
+
+    expect(links, [
+      (label: 'First', target: (environmentId: 'env-1', threadId: threadId)),
+      (label: 'Second', target: (environmentId: 'env-2', threadId: threadId)),
+      (label: 'Legacy', target: (environmentId: null, threadId: threadId)),
+      (label: 'thread-2', target: (environmentId: null, threadId: 'thread-2')),
+    ]);
+  });
+
+  test('unescapes punctuation and trims T3 link labels', () {
+    final links = extractT3ThreadLinks(
+      r'[  GPT-6.3-Astra Audit: Module Claims #2/#3 \& Proposals  ]'
+      '($v2Link)\n'
+      r'[\[brackets\] \\ \* \_ \`](t3-thread://thread-2)',
+    );
+
+    expect(links.map((link) => link.label), [
+      'GPT-6.3-Astra Audit: Module Claims #2/#3 & Proposals',
+      r'[brackets] \ * _ `',
+    ]);
+  });
+
+  test('ignores malformed T3 links and other destinations', () {
+    expect(
+      extractT3ThreadLinks('''
+[Empty](t3-thread://)
+[Missing thread](t3-thread://v2/env-1/)
+[Missing environment](t3-thread://v2//thread-1)
+[Extra segment](t3-thread://v2/env-1/thread-1/extra)
+[Whitespace](t3-thread://v2/env-1/thread 1)
+[Web](https://example.com)
+'''),
+      isEmpty,
+    );
+  });
+
   testWidgets('opens the exact delegated thread from a Markdown link', (
     tester,
   ) async {

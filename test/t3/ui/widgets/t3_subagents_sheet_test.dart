@@ -13,6 +13,15 @@ const _completed = T3SubagentSummary(
   providerInstanceId: 'codex',
 );
 
+const _review = T3SubagentSummary(
+  threadId: 'child-42',
+  title: 'Review agent',
+  status: 'failed',
+  isActive: false,
+  providerInstanceId: 'claudeAgent',
+  model: 'sonnet',
+);
+
 Future<void> _showSheet(WidgetTester tester, T3SubagentsSheet sheet) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -248,6 +257,87 @@ void main() {
 
     expect(find.byType(T3SubagentsSheet), findsNothing);
     expect(find.text('Show sheet'), findsOneWidget);
+  });
+
+  testWidgets('opens a cached row while the initial load is pending', (
+    tester,
+  ) async {
+    final load = Completer<List<T3SubagentSummary>>();
+    final open = Completer<void>();
+    final opened = <String>[];
+    await _showSheet(
+      tester,
+      T3SubagentsSheet(
+        initialSubagents: const [_completed, _review],
+        loadSubagents: () => load.future,
+        onSelectThread: (threadId) {
+          opened.add(threadId);
+          return open.future;
+        },
+      ),
+    );
+
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    await tester.tap(find.text(_completed.title));
+    expect(opened, [_completed.threadId]);
+    await tester.pump();
+
+    expect(find.byType(T3SubagentsSheet), findsOneWidget);
+    expect(_row(tester, _review.title).onTap, isNull);
+    await tester.tap(find.text(_review.title));
+    expect(opened, [_completed.threadId]);
+
+    open.complete();
+    await tester.pumpAndSettle();
+
+    expect(find.byType(T3SubagentsSheet), findsNothing);
+    expect(load.isCompleted, isFalse);
+    load.complete([_completed, _review]);
+    await tester.pump();
+  });
+
+  testWidgets('filters subagents by title, model, provider, status and ID', (
+    tester,
+  ) async {
+    await _showSheet(
+      tester,
+      T3SubagentsSheet(
+        loadSubagents: () async => [_completed, _review],
+        onSelectThread: (_) async {},
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final search = find.byKey(const Key('t3-subagents-search'));
+    expect(find.byType(ListTile), findsNWidgets(2));
+    expect(find.byTooltip('Clear filter'), findsNothing);
+
+    for (final query in [
+      'REVIEW',
+      'SONNET',
+      'CLAUDEAGENT',
+      'FAILED',
+      'CHILD',
+    ]) {
+      await tester.enterText(search, query);
+      await tester.pump();
+
+      expect(find.text(_review.title), findsOneWidget, reason: query);
+      expect(find.text(_completed.title), findsNothing, reason: query);
+    }
+
+    await tester.enterText(search, 'no-such-agent');
+    await tester.pump();
+
+    expect(find.text('No matching subagents'), findsOneWidget);
+    expect(find.byType(ListTile), findsNothing);
+    await tester.tap(find.byTooltip('Clear filter'));
+    await tester.pump();
+
+    expect(tester.widget<TextField>(search).controller!.text, isEmpty);
+    expect(find.byType(ListTile), findsNWidgets(2));
+    expect(find.text('No matching subagents'), findsNothing);
+    expect(find.byTooltip('Clear filter'), findsNothing);
   });
 
   testWidgets('keeps the sheet open on selection failure and allows retry', (

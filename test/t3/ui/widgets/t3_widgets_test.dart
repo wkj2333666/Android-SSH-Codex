@@ -12,9 +12,11 @@ import 'package:android_ssh_codex/src/t3/ui/widgets/t3_turn_item_tile.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_user_input_card.dart';
 import 'package:android_ssh_codex/src/ui/preview_browser.dart';
 import 'package:android_ssh_codex/src/ui/widgets/markdown_content.dart';
+import 'package:android_ssh_codex/src/ui/widgets/t3_thread_link_scope.dart';
 import 'package:android_ssh_codex/src/ui/widgets/timeline_item.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_math_fork/flutter_math.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -173,15 +175,23 @@ void main() {
   };
 
   for (final entry in messages.entries) {
-    testWidgets('${entry.key} renders shared Markdown and LaTeX',
-        (tester) async {
+    testWidgets('${entry.key} renders shared Markdown and LaTeX', (
+      tester,
+    ) async {
       await _pumpCard(
         tester,
         T3TurnItemTile(item: _item(entry.key, entry.value)),
       );
 
-      expect(tester.widget<MarkdownContent>(find.byType(MarkdownContent)).text,
-          _markdown);
+      expect(
+        tester.widget<MarkdownContent>(find.byType(MarkdownContent)).text,
+        _markdown,
+      );
+      final markdown = find.descendant(
+        of: find.byType(SelectionArea),
+        matching: find.byType(MarkdownBody),
+      );
+      expect(tester.widget<MarkdownBody>(markdown).selectable, isFalse);
       expect(tester.widget<Math>(find.byType(Math)).parseError, isNull);
       expect(find.byType(Table), findsOneWidget);
       expect(find.byTooltip('Copy code'), findsOneWidget);
@@ -201,6 +211,87 @@ void main() {
       }
     });
   }
+
+  const linkedThreadId = 'thread:delegated-task:command%3Amcp%3A123';
+  const threadLink = 't3-thread://v2/env-1/$linkedThreadId';
+  const linkChipsKey = Key('t3-message-thread-links');
+
+  testWidgets('assistant Markdown links and chips open the exact T3 thread', (
+    tester,
+  ) async {
+    final opened = <T3ThreadLinkTarget>[];
+    await _pumpCard(
+      tester,
+      T3ThreadLinkScope(
+        onOpen: (_, target) async => opened.add(target),
+        child: T3TurnItemTile(
+          item: _item('assistant_message', {
+            ...messages['assistant_message']!,
+            'text': '[Delegated thread]($threadLink)\n\n'
+                '[Another thread](t3-thread://v2/env-1/other)\n\n'
+                '[Duplicate]($threadLink)',
+            'streaming': false,
+          }),
+        ),
+      ),
+    );
+
+    final markdown = find.descendant(
+      of: find.byType(SelectionArea),
+      matching: find.byType(MarkdownBody),
+    );
+    final inlineLink = find.descendant(
+      of: markdown,
+      matching: find.text('Delegated thread', findRichText: true),
+    );
+    const target = (environmentId: 'env-1', threadId: linkedThreadId);
+    await _tap(tester, inlineLink);
+    expect(opened, [target]);
+
+    final chips = find.descendant(
+      of: find.byKey(linkChipsKey),
+      matching: find.byType(ActionChip),
+    );
+    expect(chips, findsNWidgets(2));
+    expect(
+      find.descendant(of: chips.first, matching: find.text('Delegated thread')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: chips.last, matching: find.text('Another thread')),
+      findsOneWidget,
+    );
+    await _tap(tester, chips.first);
+    expect(opened, [target, target]);
+  });
+
+  testWidgets('assistant thread chips require a scope and valid thread links', (
+    tester,
+  ) async {
+    T3TurnItemTile message(String text) => T3TurnItemTile(
+          item: _item('assistant_message', {
+            ...messages['assistant_message']!,
+            'text': text,
+            'streaming': false,
+          }),
+        );
+    await _pumpCard(tester, message('[Delegated thread]($threadLink)'));
+    expect(find.byKey(linkChipsKey), findsNothing);
+    expect(find.byType(ActionChip), findsNothing);
+
+    await _pumpCard(
+      tester,
+      T3ThreadLinkScope(
+        onOpen: (_, __) async => fail('Opened an invalid thread link'),
+        child: message(
+          '[Broken](t3-thread://v2/env-1/) '
+          '[Web](https://example.com)',
+        ),
+      ),
+    );
+    expect(find.byKey(linkChipsKey), findsNothing);
+    expect(find.byType(ActionChip), findsNothing);
+  });
 
   final imageBytes = base64Decode(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
@@ -661,6 +752,15 @@ void main() {
     expect(preview.maxLines, 2);
     expect(preview.overflow, TextOverflow.ellipsis);
     expect(_selectable(prompt), findsNothing);
+
+    await _tap(tester, find.text(progress));
+    expect(opened, ['item-thread']);
+    final openButton = find.text('Open');
+    await _tap(tester, openButton);
+    expect(opened, ['item-thread', 'item-thread']);
+    expect(find.text('Show details'), findsOneWidget);
+    expect(_selectable(prompt), findsNothing);
+
     await _tap(tester, find.text('Show details'));
     final viewport = find.byType(SingleChildScrollView);
     expect(tester.getSize(viewport).height, 280);
@@ -671,11 +771,8 @@ void main() {
       );
     }
 
-    final openButton = find.text('Open child thread');
-    expect(openButton, findsOneWidget);
-    expect(openButton.hitTestable(), findsNothing);
-    await _tap(tester, openButton);
-    expect(opened, ['item-thread']);
+    expect(openButton.hitTestable(), findsOneWidget);
+    expect(find.text('Open child thread'), findsNothing);
 
     await _tap(tester, find.text('Hide details'));
     expect(viewport, findsNothing);
@@ -691,6 +788,7 @@ void main() {
       await _pumpCard(tester, T3TurnItemTile(item: item));
       expect(find.text(status), findsOneWidget);
       expect(find.byTooltip('Open child thread'), findsNothing);
+      expect(find.text('Open'), findsNothing);
     }
 
     final spinner = find.byType(CircularProgressIndicator);

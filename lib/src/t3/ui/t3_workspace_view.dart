@@ -16,6 +16,7 @@ import 'widgets/t3_archived_threads_sheet.dart';
 import 'widgets/t3_model_picker_sheet.dart';
 import 'widgets/t3_project_editor_dialog.dart';
 import 'widgets/t3_provider_badge.dart';
+import 'widgets/t3_subagents_sheet.dart';
 
 class T3WorkspaceView extends StatefulWidget {
   const T3WorkspaceView({
@@ -45,7 +46,16 @@ class T3WorkspaceView extends StatefulWidget {
 
 enum _T3ListMode { projects, threads }
 
-enum _ThreadAction { rename, pin, settle, markRead, fork, archive, delete }
+enum _ThreadAction {
+  subagents,
+  rename,
+  pin,
+  settle,
+  markRead,
+  fork,
+  archive,
+  delete,
+}
 
 enum _ProjectAction { create, rename, pin, archive, delete }
 
@@ -248,44 +258,66 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
         await _controller.renameThread(thread.id, newTitle);
       });
 
-  Future<void> _threadAction(_ThreadAction action, T3ThreadShell thread) =>
-      switch (action) {
-        _ThreadAction.rename => _renameThread(thread),
-        _ThreadAction.pin => _perform(
-            thread.pinnedAt == null ? 'pin thread' : 'unpin thread',
-            () => _controller.setThreadPinned(
-              thread.id,
-              pinned: thread.pinnedAt == null,
-            ),
+  Future<void> _threadAction(_ThreadAction action, T3ThreadShell thread) {
+    final hasUnread = thread.unread || thread.hasUnreadFailure;
+    return switch (action) {
+      _ThreadAction.subagents => showModalBottomSheet<void>(
+          context: context,
+          isScrollControlled: true,
+          builder: (_) => T3SubagentsSheet(
+            initialSubagents: [
+              for (final child
+                  in _controller.activeSubagentsForParent(thread.id))
+                T3SubagentSummary(
+                  threadId: child.id,
+                  title: child.title,
+                  status: child.activeRunStatus?.wire ?? 'idle',
+                  isActive: child.activeRunStatus != null,
+                  providerInstanceId: child.providerInstanceId,
+                  model: child.modelSelection.model,
+                  updatedAt: child.updatedAt,
+                ),
+            ],
+            activeThreadId: _controller.activeThreadId,
+            loadSubagents: () => _controller.loadSubagentsForThread(thread.id),
+            onSelectThread: _controller.selectThread,
           ),
-        _ThreadAction.settle => _perform(
-            thread.settledAt == null ? 'settle thread' : 'unsettle thread',
-            () => _controller.setThreadSettled(
-              thread.id,
-              settled: thread.settledAt == null,
-            ),
+        ),
+      _ThreadAction.rename => _renameThread(thread),
+      _ThreadAction.pin => _perform(
+          thread.pinnedAt == null ? 'pin thread' : 'unpin thread',
+          () => _controller.setThreadPinned(
+            thread.id,
+            pinned: thread.pinnedAt == null,
           ),
-        _ThreadAction.markRead => _perform(
-            thread.unread ? 'mark thread read' : 'mark thread unread',
-            () => thread.unread
-                ? _controller.markThreadVisited(thread.id)
-                : _controller.markThreadUnread(thread.id),
+        ),
+      _ThreadAction.settle => _perform(
+          thread.settledAt == null ? 'settle thread' : 'unsettle thread',
+          () => _controller.setThreadSettled(
+            thread.id,
+            settled: thread.settledAt == null,
           ),
-        _ThreadAction.fork => _perform('fork thread', () async {
-            await _controller.forkThread(thread.id);
-          }),
-        _ThreadAction.delete => _perform('delete thread', () async {
-            final confirmed = await confirmT3ThreadDeletion(
-              context,
-              thread.title,
-            );
-            if (mounted && confirmed) await _controller.deleteThread(thread.id);
-          }),
-        _ThreadAction.archive => _perform(
-            'archive thread',
-            () => _controller.setThreadArchived(thread.id, archived: true),
-          ),
-      };
+        ),
+      _ThreadAction.markRead => _perform(
+          hasUnread ? 'mark thread read' : 'mark thread unread',
+          () => hasUnread
+              ? _controller.markThreadVisited(thread.id)
+              : _controller.markThreadUnread(thread.id),
+        ),
+      _ThreadAction.fork => _perform('fork thread', () async {
+          await _controller.forkThread(thread.id);
+        }),
+      _ThreadAction.delete => _perform('delete thread', () async {
+          final confirmed =
+              await confirmT3ThreadDeletion(context, thread.title);
+          if (mounted && confirmed) await _controller.deleteThread(thread.id);
+        }),
+      _ThreadAction.archive => _perform(
+          'archive thread',
+          () => _controller.setThreadArchived(thread.id, archived: true),
+        ),
+    };
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -649,6 +681,63 @@ Iterable<({String id, String name})> _projectChoices(
 ) =>
     projects.map((project) => (id: project.id, name: project.title));
 
+({Widget icon, String? label, Color color}) _threadStatusPresentation(
+  T3ThreadDisplayStatus status,
+  ColorScheme colors,
+) {
+  final brightness = colors.brightness;
+  final successColor = brightness == Brightness.dark
+      ? const Color(0xFF4ADE80)
+      : const Color(0xFF16A34A);
+  final warningColor = brightness == Brightness.dark
+      ? const Color(0xFFFBBF24)
+      : const Color(0xFFD97706);
+  final (icon, label, color) = switch (status) {
+    T3ThreadDisplayStatus.approval => (
+        Icons.gpp_maybe_outlined,
+        'Approval',
+        warningColor
+      ),
+    T3ThreadDisplayStatus.input => (
+        Icons.help_outline,
+        'Input',
+        colors.tertiary
+      ),
+    T3ThreadDisplayStatus.waiting => (
+        Icons.hourglass_empty,
+        'Waiting',
+        colors.outline
+      ),
+    T3ThreadDisplayStatus.preparing => (null, 'Setting up', colors.primary),
+    T3ThreadDisplayStatus.working => (null, 'Working', colors.primary),
+    T3ThreadDisplayStatus.limited => (
+        Icons.warning_amber_outlined,
+        'Limited',
+        warningColor
+      ),
+    T3ThreadDisplayStatus.failed => (
+        Icons.error_outline,
+        'Failed',
+        colors.error
+      ),
+    T3ThreadDisplayStatus.done => (Icons.check_circle, 'Done', successColor),
+    T3ThreadDisplayStatus.idle => (null, null, colors.outline),
+  };
+  return (
+    icon: icon == null
+        ? WorkspaceActivityIcon(
+            running: status != T3ThreadDisplayStatus.idle,
+            color: color,
+          )
+        : SizedBox.square(
+            dimension: 24,
+            child: Icon(icon, size: 18, color: color),
+          ),
+    label: label,
+    color: color,
+  );
+}
+
 class _ThreadRow extends StatelessWidget {
   const _ThreadRow({
     required this.thread,
@@ -668,37 +757,33 @@ class _ThreadRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final running = thread.activeRunStatus != null;
+    final hasUnread = thread.unread || thread.hasUnreadFailure;
     final pinned = thread.pinnedAt != null;
     final pending = thread.pendingRequestCount;
     final colors = Theme.of(context).colorScheme;
-
-    final status = WorkspaceActivityIcon(
-      running: running,
-      color: running ? colors.primary : colors.outline,
-    );
+    final displayStatus = thread.displayStatus;
+    final status = _threadStatusPresentation(displayStatus, colors);
+    final done = displayStatus == T3ThreadDisplayStatus.done;
+    final label = status.label;
+    final statusLabel = label == null
+        ? null
+        : Text(
+            label,
+            style: TextStyle(
+              color: status.color,
+              fontWeight: done ? FontWeight.w600 : null,
+            ),
+          );
     return WorkspaceConversationRow(
       selected: selected,
       onTap: onTap,
-      leading: running ? Tooltip(message: 'Active run', child: status) : status,
+      leading: status.icon,
       title: thread.title,
       subtitle: Wrap(
         crossAxisAlignment: WrapCrossAlignment.center,
         spacing: 6,
         runSpacing: 2,
         children: [
-          if (thread.unread)
-            Tooltip(
-              message: 'Unread',
-              child: Container(
-                width: 8,
-                height: 8,
-                decoration: BoxDecoration(
-                  color: colors.primary,
-                  shape: BoxShape.circle,
-                ),
-              ),
-            ),
           if (thread.settledAt != null)
             const Tooltip(
               message: 'Settled',
@@ -715,8 +800,8 @@ class _ThreadRow extends StatelessWidget {
           ),
           if (projectTitle case final title?)
             Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
-          if (running)
-            Text('Active run', style: TextStyle(color: colors.secondary)),
+          if (statusLabel != null)
+            done ? Tooltip(message: 'Unread', child: statusLabel) : statusLabel,
           if (pending > 0)
             Tooltip(
               message: '$pending pending request${pending == 1 ? '' : 's'}',
@@ -735,6 +820,10 @@ class _ThreadRow extends StatelessWidget {
         onSelected: onAction,
         itemBuilder: (_) => [
           const PopupMenuItem(
+            value: _ThreadAction.subagents,
+            child: Text('Subagents'),
+          ),
+          const PopupMenuItem(
             value: _ThreadAction.rename,
             child: Text('Rename'),
           ),
@@ -748,7 +837,7 @@ class _ThreadRow extends StatelessWidget {
           ),
           PopupMenuItem(
             value: _ThreadAction.markRead,
-            child: Text(thread.unread ? 'Mark read' : 'Mark unread'),
+            child: Text(hasUnread ? 'Mark read' : 'Mark unread'),
           ),
           const PopupMenuItem(value: _ThreadAction.fork, child: Text('Fork')),
           const PopupMenuItem(
@@ -780,7 +869,13 @@ class _SubagentChildRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final running = child.activeRunStatus != null;
+    final displayStatus = child.displayStatus;
+    final status = _threadStatusPresentation(
+      displayStatus == T3ThreadDisplayStatus.limited
+          ? T3ThreadDisplayStatus.idle
+          : displayStatus,
+      colors,
+    );
     return Padding(
       padding: const EdgeInsets.only(left: 28),
       child: ListTile(
@@ -797,10 +892,7 @@ class _SubagentChildRow extends StatelessWidget {
               size: 16,
               color: colors.outline,
             ),
-            WorkspaceActivityIcon(
-              running: running,
-              color: running ? colors.primary : colors.outline,
-            ),
+            status.icon,
           ],
         ),
         title: Text(child.title, maxLines: 1, overflow: TextOverflow.ellipsis),

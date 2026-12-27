@@ -62,29 +62,36 @@ const _threadCreated = {
   'targetProviderInstanceId': 'codex',
   'targetModel': 'gpt-6.2-sol',
 };
+const _shellThread = <String, Object?>{
+  'id': 'thread-1',
+  'projectId': 'project-1',
+  'title': 'Thread',
+  'providerInstanceId': 'codex',
+  'modelSelection': modelSelection,
+  'runtimeMode': 'approval-required',
+  'interactionMode': 'default',
+  'branch': null,
+  'worktreePath': null,
+  'createdAt': timestamp,
+  'updatedAt': timestamp,
+  'archivedAt': null,
+  'settledAt': null,
+  'status': 'idle',
+  'pendingRuntimeRequest': null,
+  'latestVisibleMessage': null,
+};
 
 void main() {
   test('decodes delegated task lineage in shell and projection threads', () {
     const id = 'thread:delegated-task:command%3Amcp%3A'
         '077bf7af-c89a-40d3-9bea-1bc2e2106563%3Adelegate-task%3A'
         't3-android-w14-models-rpc-v1';
-    const thread = <String, Object?>{
+    final thread = <String, Object?>{
+      ..._shellThread,
       'id': id,
-      'projectId': 'project-1',
       'title': 'W14 models and RPC',
-      'providerInstanceId': 'codex',
-      'modelSelection': modelSelection,
-      'runtimeMode': 'approval-required',
-      'interactionMode': 'default',
       'branch': 't3/android-w14-models-rpc',
-      'worktreePath': null,
-      'createdAt': timestamp,
-      'updatedAt': timestamp,
-      'archivedAt': null,
-      'settledAt': null,
       'status': 'running',
-      'pendingRuntimeRequest': null,
-      'latestVisibleMessage': null,
     };
     const lineage = {
       'parentThreadId': 'thread-parent',
@@ -93,7 +100,7 @@ void main() {
       'sideChat': false,
       'workflowStep': false,
     };
-    const delegatedThread = {...thread, 'lineage': lineage};
+    final delegatedThread = {...thread, 'lineage': lineage};
     for (final shell in [
       T3ThreadShell.fromJson(delegatedThread),
       T3ThreadShell.fromProjectionJson(delegatedThread),
@@ -129,6 +136,170 @@ void main() {
           'ThreadShell.lineage.rootThreadId',
         ),
       ),
+    );
+  });
+
+  group('ThreadShell status', () {
+    const earlier = '2026-12-02T07:00:00.000Z';
+    const later = '2026-12-02T08:00:00.000Z';
+    final completed = {
+      ..._shellThread,
+      'status': 'completed',
+      'latestRunCompletedAt': timestamp,
+      'lastVisitedAt': earlier,
+    };
+    const message = {
+      'id': 'message-1',
+      'role': 'assistant',
+      'text': 'New reply',
+      'updatedAt': timestamp,
+    };
+
+    test('uses run completion and visit times without a visible message', () {
+      final thread = T3ThreadShell.fromJson(completed);
+      expect(thread.latestRunStatus, T3RunStatus.completed);
+      expect(thread.latestRunCompletedAt, DateTime.parse(timestamp));
+      expect(thread.lastVisitedAt, DateTime.parse(earlier));
+      expect(thread.unread, isTrue);
+      expect(thread.hasUnreadFailure, isFalse);
+      for (final visitedAt in [null, timestamp, later]) {
+        final visited = T3ThreadShell.fromJson({
+          ...completed,
+          'lastVisitedAt': visitedAt,
+        });
+        expect(visited.unread, isFalse, reason: 'lastVisitedAt: $visitedAt');
+      }
+
+      final projection = T3ThreadShell.fromProjectionJson(completed);
+      expect(projection.latestRunStatus, isNull);
+      expect(projection.unread, isFalse);
+      expect(projection.displayStatus, T3ThreadDisplayStatus.idle);
+    });
+
+    test('excludes interrupted, cancelled, and quiet completions', () {
+      for (final (status, quiet) in [
+        ('interrupted', false),
+        ('cancelled', false),
+        ('completed', true),
+      ]) {
+        final thread = T3ThreadShell.fromJson({
+          ...completed,
+          'status': status,
+          'latestRunQuiet': quiet,
+          'latestVisibleMessage': message,
+        });
+        expect(thread.latestRunQuiet, quiet);
+        expect(thread.unread, isFalse, reason: '$status, quiet: $quiet');
+      }
+    });
+
+    test(
+      'uses the legacy assistant message when completion time is absent',
+      () {
+        for (final (role, visitedAt, unread) in [
+          ('assistant', null, true),
+          ('assistant', earlier, true),
+          ('assistant', timestamp, false),
+          ('user', earlier, false),
+        ]) {
+          final thread = T3ThreadShell.fromJson({
+            ..._shellThread,
+            'latestVisibleMessage': {...message, 'role': role},
+            'lastVisitedAt': visitedAt,
+          });
+          expect(thread.latestRunStatus, isNull);
+          expect(thread.unread, unread, reason: '$role, visited: $visitedAt');
+        }
+      },
+    );
+
+    test(
+      'uses the most recent run phase available to detect unread failure',
+      () {
+        final failed = {..._shellThread, 'status': 'failed'};
+        for (final (times, unreadFailure) in <(Map<String, Object?>, bool)>[
+          ({'latestRunCompletedAt': timestamp}, true),
+          ({'latestRunCompletedAt': timestamp, 'lastVisitedAt': earlier}, true),
+          (
+            {'latestRunCompletedAt': timestamp, 'lastVisitedAt': timestamp},
+            false,
+          ),
+          ({'latestRunCompletedAt': timestamp, 'lastVisitedAt': later}, false),
+          (
+            {
+              'latestRunStartedAt': timestamp,
+              'latestRunRequestedAt': earlier,
+              'lastVisitedAt': earlier,
+            },
+            true,
+          ),
+          (
+            {
+              'latestRunStartedAt': timestamp,
+              'latestRunRequestedAt': earlier,
+              'lastVisitedAt': timestamp,
+            },
+            false,
+          ),
+          ({'latestRunRequestedAt': timestamp, 'lastVisitedAt': earlier}, true),
+          ({'lastVisitedAt': timestamp}, true),
+        ]) {
+          final thread = T3ThreadShell.fromJson({...failed, ...times});
+          expect(thread.hasUnreadFailure, unreadFailure, reason: '$times');
+        }
+      },
+    );
+
+    test(
+      'prioritizes pending requests, activity, failure, then completion',
+      () {
+        final failed = {...completed, 'status': 'failed'};
+        const pending = {'id': 'request-1', 'createdAt': timestamp};
+        for (final (expected, changes)
+            in <(T3ThreadDisplayStatus, Map<String, Object?>)>[
+          (
+            T3ThreadDisplayStatus.approval,
+            {
+              'pendingRuntimeRequest': {...pending, 'kind': 'approval'},
+              'activityRunStatus': 'waiting',
+            },
+          ),
+          (
+            T3ThreadDisplayStatus.input,
+            {
+              'pendingRuntimeRequest': {...pending, 'kind': 'user_input'},
+              'activityRunStatus': 'running',
+            },
+          ),
+          (T3ThreadDisplayStatus.waiting, {'activityRunStatus': 'waiting'}),
+          (
+            T3ThreadDisplayStatus.waiting,
+            {'activityRunStatus': 'running', 'blockedOnThreadWait': true},
+          ),
+          (
+            T3ThreadDisplayStatus.preparing,
+            {'activityRunStatus': 'preparing', 'blockedOnThreadWait': true},
+          ),
+          (T3ThreadDisplayStatus.working, {'activityRunStatus': 'running'}),
+          (
+            T3ThreadDisplayStatus.limited,
+            {'lastErrorClass': 'usage_limit'},
+          ),
+          (T3ThreadDisplayStatus.failed, {}),
+          (T3ThreadDisplayStatus.done, {'status': 'completed'}),
+          (T3ThreadDisplayStatus.idle, {'lastVisitedAt': timestamp}),
+        ]) {
+          expect(
+            T3ThreadShell.fromJson({...failed, ...changes}).displayStatus,
+            expected,
+            reason: '$changes',
+          );
+        }
+        expect(
+          T3ThreadShell.fromJson(_shellThread).displayStatus,
+          T3ThreadDisplayStatus.idle,
+        );
+      },
     );
   });
 

@@ -938,7 +938,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
     );
   }
 
-  Widget _activeSubagentsStrip(List<T3SubagentSummary> subagents) {
+  Widget _subagentsStrip(String threadId, List<T3SubagentSummary> subagents) {
     return SingleChildScrollView(
       key: const Key('t3-active-subagents-strip'),
       scrollDirection: Axis.horizontal,
@@ -946,12 +946,30 @@ class _T3ThreadViewState extends State<T3ThreadView> {
       child: Row(
         spacing: 8,
         children: [
-          for (final subagent in subagents)
+          ActionChip(
+            avatar: const Icon(Icons.hub_outlined, size: 16),
+            label: Text('Subagents (${subagents.length})'),
+            onPressed: _controller.isConnected
+                ? () => _showSubagents(threadId, subagents)
+                : null,
+          ),
+          for (final subagent in subagents.take(8))
             ActionChip(
-              avatar: const SizedBox.square(
-                dimension: 14,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              ),
+              avatar: subagent.isActive
+                  ? const SizedBox.square(
+                      dimension: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : switch (subagent.status) {
+                      'completed' =>
+                        const Icon(Icons.check_circle_outline, size: 16),
+                      'failed' => Icon(Icons.error_outline,
+                          size: 16, color: Theme.of(context).colorScheme.error),
+                      'interrupted' ||
+                      'cancelled' =>
+                        const Icon(Icons.stop_circle_outlined, size: 16),
+                      _ => const Icon(Icons.hub_outlined, size: 16),
+                    },
               label: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 220),
                 child: Text(
@@ -1005,6 +1023,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
           onBack: widget.onBack,
           backTooltip:
               hasParent ? 'Return to parent thread' : 'Back to threads',
+          subagentCount: subagents.length,
           activeSubagentCount: activeSubagents.length,
           onShowSubagents: () => _showSubagents(threadId, subagents),
           onChangeModel: changeModel,
@@ -1031,7 +1050,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
           ),
         ),
         const Divider(height: 1),
-        if (activeSubagents.isNotEmpty) _activeSubagentsStrip(activeSubagents),
+        if (subagents.isNotEmpty) _subagentsStrip(threadId, subagents),
         if (_controller.activeThreadError != null)
           ListTile(
             title: Text(
@@ -1084,6 +1103,7 @@ class _ThreadHeader extends StatelessWidget {
     required this.connected,
     required this.onBack,
     required this.backTooltip,
+    required this.subagentCount,
     required this.activeSubagentCount,
     required this.onShowSubagents,
     required this.onChangeModel,
@@ -1100,6 +1120,7 @@ class _ThreadHeader extends StatelessWidget {
   final bool connected;
   final VoidCallback? onBack;
   final String backTooltip;
+  final int subagentCount;
   final int activeSubagentCount;
   final VoidCallback onShowSubagents;
   final VoidCallback? onChangeModel;
@@ -1146,8 +1167,9 @@ class _ThreadHeader extends StatelessWidget {
           IconButton(
             tooltip: 'Subagents',
             icon: Badge(
-              isLabelVisible: activeSubagentCount > 0,
-              label: Text('$activeSubagentCount'),
+              isLabelVisible: subagentCount > 0,
+              label: Text(
+                  '${activeSubagentCount > 0 ? activeSubagentCount : subagentCount}'),
               child: const Icon(Icons.hub_outlined),
             ),
             onPressed: connected ? onShowSubagents : null,
