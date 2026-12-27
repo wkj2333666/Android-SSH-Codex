@@ -32,6 +32,7 @@ object ConnectionRuntime {
             else result.notImplemented()
         }
         PublicDownloads.install(app, created.dartExecutor.binaryMessenger)
+        ThreadNotifications.install(app, created.dartExecutor.binaryMessenger)
         installDetachedHandlers(app, created)
         created.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
         DiagnosticLog.record(app, "runtime.created")

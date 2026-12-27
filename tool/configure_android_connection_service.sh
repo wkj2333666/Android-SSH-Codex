@@ -38,6 +38,7 @@ cp "$template_root/MainActivity.kt" "$template_root/ConnectionService.kt" "$temp
 cp "$template_root/AttachmentPicker.kt" "$kotlin_dir/"
 cp "$template_root/AttachmentDownloads.kt" "$kotlin_dir/"
 cp "$template_root/PublicDownloads.kt" "$kotlin_dir/"
+cp "$template_root/ThreadNotifications.kt" "$kotlin_dir/"
 cp "$template_root/VideoPreviewActivity.kt" "$kotlin_dir/"
 cp "$template_root/ConnectionDiagnostics.kt" "$kotlin_dir/"
 cp "$template_root/ConnectionRuntime.kt" "$kotlin_dir/"
