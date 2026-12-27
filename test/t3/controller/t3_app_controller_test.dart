@@ -689,6 +689,54 @@ void main() {
     });
   });
 
+  _test('visits unread completions and failures without visible messages', (
+    h,
+  ) async {
+    await h.connect();
+    final controller = h.controller;
+    final socket = h.sockets.single;
+    socket.chunk('orchestration.subscribeShell', [
+      {
+        'kind': 'snapshot',
+        'snapshot': {
+          'schemaVersion': 2,
+          'snapshotSequence': 2,
+          'projects': [],
+          'threads': [
+            {
+              ..._thread('completed'),
+              'status': 'completed',
+              'latestRunCompletedAt': timestamp,
+              'lastVisitedAt': '2026-12-02T07:00:00.000Z',
+            },
+            {
+              ..._thread('failed'),
+              'status': 'failed',
+              'latestRunStartedAt': timestamp,
+              'lastVisitedAt': '2026-12-02T07:00:00.000Z',
+            },
+          ],
+          'archivedThreads': [],
+        },
+      },
+    ]);
+    await pumpEventQueue(times: 1);
+    final failed = controller.threadById('failed')!;
+    expect(failed.unread, isFalse);
+    expect(failed.hasUnreadFailure, isTrue);
+    await controller.selectThread('completed');
+    await controller.selectThread('failed');
+    expect(socket.commands, [
+      for (final id in ['completed', 'failed'])
+        allOf(
+          containsPair('type', 'thread.visit'),
+          containsPair('threadId', id),
+          containsPair('opened', true),
+          containsPair('visitedAt', h.now.toIso8601String()),
+        ),
+    ]);
+  });
+
   _test('visits unread threads and dispatches thread lifecycle commands',
       (h) async {
     const shell = 'orchestration.subscribeShell';

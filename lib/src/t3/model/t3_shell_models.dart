@@ -58,6 +58,18 @@ enum T3RunStatus {
       );
 }
 
+enum T3ThreadDisplayStatus {
+  approval,
+  input,
+  waiting,
+  preparing,
+  working,
+  limited,
+  failed,
+  done,
+  idle,
+}
+
 final class T3ThreadShell {
   const T3ThreadShell({
     required this.id,
@@ -75,6 +87,15 @@ final class T3ThreadShell {
     this.pinnedAt,
     this.settledAt,
     this.activeRunStatus,
+    this.latestRunStatus,
+    this.pendingRequestKind,
+    this.blockedOnThreadWait = false,
+    this.lastErrorClass,
+    this.latestRunRequestedAt,
+    this.latestRunStartedAt,
+    this.latestRunCompletedAt,
+    this.lastVisitedAt,
+    this.latestRunQuiet = false,
     this.pendingRequestCount = 0,
     this.unread = false,
     this.isListed = true,
@@ -92,15 +113,20 @@ final class T3ThreadShell {
     final activity = wire.nullable<String>('activityRunStatus', optional: true);
     final pending =
         wire.nullable<Map<String, Object?>>('pendingRuntimeRequest');
+    String? pendingRequestKind;
     if (pending != null) {
       final request = wire.object('pendingRuntimeRequest');
       request.id('id');
-      request.id('kind');
+      pendingRequestKind = request.id('kind');
       request.date('createdAt');
     }
     final latest = wire.nullable<Map<String, Object?>>('latestVisibleMessage');
     final lastVisitedAt = wire.nullableDate('lastVisitedAt', optional: true);
-    var unread = false;
+    final latestRunCompletedAt =
+        wire.nullableDate('latestRunCompletedAt', optional: true);
+    final latestRunQuiet =
+        wire.nullable<bool>('latestRunQuiet', optional: true) ?? false;
+    var unreadMessage = false;
     if (latest != null) {
       final message = wire.object('latestVisibleMessage');
       message.id('id');
@@ -108,9 +134,16 @@ final class T3ThreadShell {
           message.literal('role', const ['user', 'assistant', 'system']);
       message.required<String>('text');
       final updatedAt = message.date('updatedAt');
-      unread = role == 'assistant' &&
+      unreadMessage = role == 'assistant' &&
           (lastVisitedAt == null || updatedAt.isAfter(lastVisitedAt));
     }
+    final unread = latestRunCompletedAt == null
+        ? unreadMessage
+        : runStatus != T3RunStatus.interrupted &&
+            runStatus != T3RunStatus.cancelled &&
+            !latestRunQuiet &&
+            lastVisitedAt != null &&
+            latestRunCompletedAt.isAfter(lastVisitedAt);
     return T3ThreadShell._decode(
       wire,
       activeRunStatus: activity == null
@@ -122,6 +155,18 @@ final class T3ThreadShell {
                   const ['preparing', 'starting', 'running', 'waiting']),
               '${wire.path}.activityRunStatus',
             ),
+      latestRunStatus: runStatus,
+      pendingRequestKind: pendingRequestKind,
+      blockedOnThreadWait:
+          wire.nullable<bool>('blockedOnThreadWait', optional: true) ?? false,
+      lastErrorClass: wire.nullable<String>('lastErrorClass', optional: true),
+      latestRunRequestedAt:
+          wire.nullableDate('latestRunRequestedAt', optional: true),
+      latestRunStartedAt:
+          wire.nullableDate('latestRunStartedAt', optional: true),
+      latestRunCompletedAt: latestRunCompletedAt,
+      lastVisitedAt: lastVisitedAt,
+      latestRunQuiet: latestRunQuiet,
       pendingRequestCount: pending == null ? 0 : 1,
       unread: unread,
     );
@@ -135,6 +180,15 @@ final class T3ThreadShell {
   factory T3ThreadShell._decode(
     T3Wire wire, {
     T3RunStatus? activeRunStatus,
+    T3RunStatus? latestRunStatus,
+    String? pendingRequestKind,
+    bool blockedOnThreadWait = false,
+    String? lastErrorClass,
+    DateTime? latestRunRequestedAt,
+    DateTime? latestRunStartedAt,
+    DateTime? latestRunCompletedAt,
+    DateTime? lastVisitedAt,
+    bool latestRunQuiet = false,
     int pendingRequestCount = 0,
     bool unread = false,
   }) {
@@ -171,6 +225,15 @@ final class T3ThreadShell {
         optional: wire.path == 'AppThread',
       ),
       activeRunStatus: activeRunStatus,
+      latestRunStatus: latestRunStatus,
+      pendingRequestKind: pendingRequestKind,
+      blockedOnThreadWait: blockedOnThreadWait,
+      lastErrorClass: lastErrorClass,
+      latestRunRequestedAt: latestRunRequestedAt,
+      latestRunStartedAt: latestRunStartedAt,
+      latestRunCompletedAt: latestRunCompletedAt,
+      lastVisitedAt: lastVisitedAt,
+      latestRunQuiet: latestRunQuiet,
       pendingRequestCount: pendingRequestCount,
       unread: unread,
       isListed: _isListedLineage(lineage),
@@ -210,6 +273,15 @@ final class T3ThreadShell {
   final DateTime? pinnedAt;
   final DateTime? settledAt;
   final T3RunStatus? activeRunStatus;
+  final T3RunStatus? latestRunStatus;
+  final String? pendingRequestKind;
+  final bool blockedOnThreadWait;
+  final String? lastErrorClass;
+  final DateTime? latestRunRequestedAt;
+  final DateTime? latestRunStartedAt;
+  final DateTime? latestRunCompletedAt;
+  final DateTime? lastVisitedAt;
+  final bool latestRunQuiet;
   final int pendingRequestCount;
   final bool unread;
   final bool isListed;
@@ -218,4 +290,35 @@ final class T3ThreadShell {
   final String? relationshipToParent;
 
   bool get isSubagent => relationshipToParent == 'subagent';
+
+  bool get hasUnreadFailure {
+    if (latestRunStatus != T3RunStatus.failed) return false;
+    final visitedAt = lastVisitedAt;
+    if (visitedAt == null) return true;
+    final failureAt =
+        latestRunCompletedAt ?? latestRunStartedAt ?? latestRunRequestedAt;
+    return failureAt == null || failureAt.isAfter(visitedAt);
+  }
+
+  T3ThreadDisplayStatus get displayStatus {
+    if (pendingRequestKind == 'approval') return T3ThreadDisplayStatus.approval;
+    if (pendingRequestKind == 'user_input') return T3ThreadDisplayStatus.input;
+    final active = activeRunStatus;
+    if (active != null) {
+      if (active == T3RunStatus.waiting ||
+          (active == T3RunStatus.running && blockedOnThreadWait)) {
+        return T3ThreadDisplayStatus.waiting;
+      }
+      if (active == T3RunStatus.preparing) {
+        return T3ThreadDisplayStatus.preparing;
+      }
+      return T3ThreadDisplayStatus.working;
+    }
+    if (hasUnreadFailure) {
+      return lastErrorClass == 'usage_limit'
+          ? T3ThreadDisplayStatus.limited
+          : T3ThreadDisplayStatus.failed;
+    }
+    return unread ? T3ThreadDisplayStatus.done : T3ThreadDisplayStatus.idle;
+  }
 }

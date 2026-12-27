@@ -1484,7 +1484,9 @@ final class T3AppController extends ChangeNotifier {
       _subscribeThread(session);
       final thread = _shellState.threads[threadId] ??
           _shellState.archivedThreads[threadId];
-      if (threadId != null && thread?.unread == true) {
+      if (threadId != null &&
+          thread != null &&
+          (thread.unread || thread.hasUnreadFailure)) {
         unawaited(
           markThreadVisited(threadId).catchError((Object error) {
             Diagnostics.record(

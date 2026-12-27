@@ -828,6 +828,7 @@ void main() {
     }
 
     await publish(unread);
+    expect(find.text('Done'), findsOneWidget);
     expect(find.byTooltip('Unread'), findsOneWidget);
     await server.openExistingThread(tester);
     expect(
@@ -841,6 +842,7 @@ void main() {
     await menu('Mark read');
     expect(socket.commands.last['type'], 'thread.visit');
     await publish({...unread, 'lastVisitedAt': timestamp});
+    expect(find.text('Done'), findsNothing);
     expect(find.byTooltip('Unread'), findsNothing);
     await menu('Mark unread');
     expect(socket.commands.last['type'], 'thread.mark-unread');
@@ -871,6 +873,130 @@ void main() {
           containsPair('type', 'thread.delete'),
           containsPair('threadId', 'thread-1'),
         ));
+  });
+
+  _testApp('shows a green Done indicator and clears it after visiting', (
+    tester,
+    server,
+  ) async {
+    await server.mountWorkspace(tester);
+    final socket = server.socket;
+    final completed = {
+      ..._shellThread('thread-1', 'Codex thread', _codex),
+      'status': 'completed',
+      'latestRunCompletedAt': timestamp,
+      'lastVisitedAt': '2026-12-02T07:00:00.000Z',
+    };
+    var sequence = 8;
+    Future<void> publish(Map<String, Object?> thread) async {
+      socket.chunk(_subscribeShell, [
+        {
+          'kind': 'thread.updated',
+          'sequence': ++sequence,
+          'location': 'active',
+          'thread': thread,
+        },
+      ]);
+      await _finishAnimations(tester);
+    }
+
+    await publish(completed);
+    final done = find.text('Done');
+    final check = find.byIcon(Icons.check_circle);
+    final unread = find.byTooltip('Unread');
+    expect(done, findsOneWidget);
+    expect(check, findsOneWidget);
+    final colors = Theme.of(tester.element(done)).colorScheme;
+    final green = colors.brightness == Brightness.dark
+        ? const Color(0xFF4ADE80)
+        : const Color(0xFF16A34A);
+    expect(tester.widget<Text>(done).style?.color, green);
+    expect(tester.widget<Icon>(check).color, green);
+    expect(unread, findsOneWidget);
+    expect(find.descendant(of: unread, matching: done), findsOneWidget);
+
+    await server.openExistingThread(tester);
+    final visit = socket.commands.single;
+    expect(visit, containsPair('type', 'thread.visit'));
+    await publish({...completed, 'lastVisitedAt': visit['visitedAt']});
+    await _tapTooltip(tester, 'Back to threads');
+    expect(find.text('Codex thread'), findsOneWidget);
+    expect(done, findsNothing);
+    expect(check, findsNothing);
+    expect(unread, findsNothing);
+  });
+
+  _testApp('shows live run statuses and marks an unread failure read', (
+    tester,
+    server,
+  ) async {
+    await server.mountWorkspace(tester);
+    final socket = server.socket;
+    final thread = _shellThread('thread-1', 'Codex thread', _codex);
+    final row = find.byKey(const ValueKey('thread-1'));
+    Finder inRow(Finder target) => find.descendant(of: row, matching: target);
+    var sequence = 8;
+    const failure = {'status': 'failed', 'latestRunStartedAt': timestamp};
+    for (final (label, icon, changes)
+        in <(String, IconData?, Map<String, Object?>)>[
+      ('Working', null, {'status': 'running'}),
+      ('Setting up', null, {'status': 'preparing'}),
+      ('Waiting', Icons.hourglass_empty, {'status': 'waiting'}),
+      (
+        'Input',
+        Icons.help_outline,
+        {
+          'status': 'running',
+          'pendingRuntimeRequest': {
+            'id': 'input-1',
+            'kind': 'user_input',
+            'createdAt': timestamp,
+          },
+        },
+      ),
+      (
+        'Limited',
+        Icons.warning_amber_outlined,
+        {...failure, 'lastErrorClass': 'usage_limit'},
+      ),
+      ('Failed', Icons.error_outline, failure),
+    ]) {
+      socket.chunk(_subscribeShell, [
+        {
+          'kind': 'thread.updated',
+          'sequence': ++sequence,
+          'location': 'active',
+          'thread': {...thread, ...changes},
+        },
+      ]);
+      await _finishAnimations(tester);
+      expect(inRow(find.text(label)), findsOneWidget);
+      expect(
+        inRow(
+          icon == null
+              ? find.byType(CircularProgressIndicator)
+              : find.byIcon(icon),
+        ),
+        findsOneWidget,
+      );
+    }
+
+    await _tapFinder(tester, inRow(find.byTooltip('Thread actions')));
+    await _tap(tester, 'Mark read');
+    final visit = socket.commands.single;
+    expect(visit, containsPair('type', 'thread.visit'));
+    socket.chunk(_subscribeShell, [
+      {
+        'kind': 'thread.updated',
+        'sequence': ++sequence,
+        'location': 'active',
+        'thread': {...thread, ...failure, 'lastVisitedAt': visit['visitedAt']},
+      },
+    ]);
+    await _finishAnimations(tester);
+    expect(inRow(find.text('Failed')), findsNothing);
+    await _tapFinder(tester, inRow(find.byTooltip('Thread actions')));
+    expect(find.text('Mark unread'), findsOneWidget);
   });
 
   _testApp(
@@ -1369,7 +1495,9 @@ void main() {
     expect(find.byType(T3ProviderBadge), findsNWidgets(2));
     expect(find.text('Codex'), findsOneWidget);
     expect(find.text('Antigravity'), findsOneWidget);
-    expect(find.byTooltip('Active run'), findsOneWidget);
+    expect(find.text('Approval'), findsOneWidget);
+    expect(find.byIcon(Icons.gpp_maybe_outlined), findsOneWidget);
+    expect(find.text('Working'), findsNothing);
     expect(find.byTooltip('1 pending request'), findsOneWidget);
     expect(find.byTooltip('Pinned'), findsOneWidget);
     await _tapFinder(
@@ -2743,10 +2871,10 @@ Map<String, Object?> _shellThread(
       ...appThread(id, title: title),
       'providerInstanceId': model['instanceId'],
       'modelSelection': model,
-      'status': active ? 'waiting' : 'idle',
+      'status': active ? 'running' : 'idle',
       'pinnedAt': active ? timestamp : null,
       'pendingRuntimeRequest': active
-          ? {'id': 'approval-1', 'kind': 'command', 'createdAt': timestamp}
+          ? {'id': 'approval-1', 'kind': 'approval', 'createdAt': timestamp}
           : null,
       'latestVisibleMessage': null,
     };
