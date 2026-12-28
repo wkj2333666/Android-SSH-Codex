@@ -61,6 +61,7 @@ enum _ProjectAction { create, rename, pin, archive, delete }
 
 class _T3WorkspaceViewState extends State<T3WorkspaceView> {
   final _search = TextEditingController();
+  final _expandedSubagents = <String>{};
   _T3ListMode _mode = _T3ListMode.projects;
   bool _creating = false;
 
@@ -635,6 +636,8 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
         final thread = threads[index - 1];
         final provider = providers[thread.providerInstanceId];
         final canOpen = _controller.isConnected && !_creating;
+        final subagents = _controller.activeSubagentsForParent(thread.id);
+        final expanded = _expandedSubagents.contains(thread.id);
         return Column(
           key: ValueKey(thread.id),
           children: [
@@ -657,13 +660,24 @@ class _T3WorkspaceViewState extends State<T3WorkspaceView> {
                   ? (action) => _threadAction(action, thread)
                   : null,
             ),
-            for (final child in _controller.activeSubagentsForParent(thread.id))
-              _SubagentChildRow(
-                key: ValueKey(child.id),
-                child: child,
-                selected: child.id == _controller.activeThreadId,
-                onTap: canOpen
-                    ? () => _perform(
+            if (subagents.isNotEmpty)
+              _SubagentGroupToggle(
+                key: ValueKey(('t3-subagent-toggle', thread.id)),
+                subagents: subagents,
+                expanded: expanded,
+                onTap: () => setState(() {
+                  if (!_expandedSubagents.remove(thread.id)) {
+                    _expandedSubagents.add(thread.id);
+                  }
+                }),
+              ),
+            if (expanded && subagents.isNotEmpty)
+              _SubagentChildViewport(
+                key: ValueKey(('t3-subagent-viewport', thread.id)),
+                subagents: subagents,
+                activeThreadId: _controller.activeThreadId,
+                onTapChild: canOpen
+                    ? (child) => _perform(
                           'open subagent',
                           () => _controller.selectThread(child.id),
                         )
@@ -854,6 +868,126 @@ class _ThreadRow extends StatelessWidget {
   }
 }
 
+class _SubagentGroupToggle extends StatelessWidget {
+  const _SubagentGroupToggle({
+    required this.subagents,
+    required this.expanded,
+    required this.onTap,
+    super.key,
+  });
+
+  final List<T3ThreadShell> subagents;
+  final bool expanded;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final count = subagents.length;
+    final running = subagents.where((s) => s.activeRunStatus != null).length;
+    final Widget statusIcon;
+    if (subagents
+        .any((s) => s.displayStatus == T3ThreadDisplayStatus.approval)) {
+      statusIcon =
+          _threadStatusPresentation(T3ThreadDisplayStatus.approval, colors)
+              .icon;
+    } else if (subagents.any(
+      (s) => s.displayStatus == T3ThreadDisplayStatus.input,
+    )) {
+      statusIcon =
+          _threadStatusPresentation(T3ThreadDisplayStatus.input, colors).icon;
+    } else if (running > 0) {
+      statusIcon = WorkspaceActivityIcon(running: true, color: colors.primary);
+    } else {
+      statusIcon = Icon(Icons.hub_outlined, size: 16, color: colors.outline);
+    }
+    final label = '$count ${count == 1 ? 'subagent' : 'subagents'}';
+    return Padding(
+      padding: const EdgeInsets.only(left: 28),
+      child: ListTile(
+        dense: true,
+        visualDensity: VisualDensity.compact,
+        onTap: onTap,
+        leading: Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: 6,
+          children: [
+            Icon(
+              expanded ? Icons.expand_less : Icons.expand_more,
+              size: 18,
+              color: colors.outline,
+            ),
+            statusIcon,
+          ],
+        ),
+        title: Text(running > 0 ? '$label · $running running' : label),
+      ),
+    );
+  }
+}
+
+class _SubagentChildViewport extends StatefulWidget {
+  const _SubagentChildViewport({
+    required this.subagents,
+    required this.activeThreadId,
+    required this.onTapChild,
+    super.key,
+  });
+
+  final List<T3ThreadShell> subagents;
+  final String? activeThreadId;
+  final ValueChanged<T3ThreadShell>? onTapChild;
+
+  @override
+  State<_SubagentChildViewport> createState() => _SubagentChildViewportState();
+}
+
+class _SubagentChildViewportState extends State<_SubagentChildViewport> {
+  final _scroll = ScrollController();
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    final available =
+        media.size.height - media.viewInsets.bottom - media.padding.vertical;
+    final maxHeight = (available * 0.35).clamp(120.0, 260.0).toDouble();
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxHeight),
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (_) => true,
+        child: Scrollbar(
+          controller: _scroll,
+          thumbVisibility: widget.subagents.length > 4,
+          child: ListView.builder(
+            controller: _scroll,
+            primary: false,
+            shrinkWrap: true,
+            padding: const EdgeInsets.only(right: 8),
+            itemCount: widget.subagents.length,
+            itemBuilder: (context, index) {
+              final child = widget.subagents[index];
+              return _SubagentChildRow(
+                key: ValueKey(child.id),
+                child: child,
+                selected: child.id == widget.activeThreadId,
+                onTap: widget.onTapChild == null
+                    ? null
+                    : () => widget.onTapChild!(child),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _SubagentChildRow extends StatelessWidget {
   const _SubagentChildRow({
     required this.child,
@@ -869,13 +1003,7 @@ class _SubagentChildRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final displayStatus = child.displayStatus;
-    final status = _threadStatusPresentation(
-      displayStatus == T3ThreadDisplayStatus.limited
-          ? T3ThreadDisplayStatus.idle
-          : displayStatus,
-      colors,
-    );
+    final status = _threadStatusPresentation(child.displayStatus, colors);
     return Padding(
       padding: const EdgeInsets.only(left: 28),
       child: ListTile(
