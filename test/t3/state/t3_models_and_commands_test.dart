@@ -155,6 +155,23 @@ void main() {
       'updatedAt': timestamp,
     };
 
+    test('decodes the pending runtime request ID when present', () {
+      final thread = T3ThreadShell.fromJson({
+        ..._shellThread,
+        'pendingRuntimeRequest': {
+          'id': 'request-1',
+          'kind': 'approval',
+          'createdAt': timestamp,
+        },
+      });
+      expect(thread.pendingRequestId, 'request-1');
+      expect(T3ThreadShell.fromJson(_shellThread).pendingRequestId, isNull);
+      expect(
+        T3ThreadShell.fromProjectionJson(_shellThread).pendingRequestId,
+        isNull,
+      );
+    });
+
     test('uses run completion and visit times without a visible message', () {
       final thread = T3ThreadShell.fromJson(completed);
       expect(thread.latestRunStatus, T3RunStatus.completed);

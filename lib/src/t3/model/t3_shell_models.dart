@@ -88,6 +88,7 @@ final class T3ThreadShell {
     this.settledAt,
     this.activeRunStatus,
     this.latestRunStatus,
+    this.pendingRequestId,
     this.pendingRequestKind,
     this.blockedOnThreadWait = false,
     this.lastErrorClass,
@@ -113,10 +114,11 @@ final class T3ThreadShell {
     final activity = wire.nullable<String>('activityRunStatus', optional: true);
     final pending =
         wire.nullable<Map<String, Object?>>('pendingRuntimeRequest');
+    String? pendingRequestId;
     String? pendingRequestKind;
     if (pending != null) {
       final request = wire.object('pendingRuntimeRequest');
-      request.id('id');
+      pendingRequestId = request.id('id');
       pendingRequestKind = request.id('kind');
       request.date('createdAt');
     }
@@ -156,6 +158,7 @@ final class T3ThreadShell {
               '${wire.path}.activityRunStatus',
             ),
       latestRunStatus: runStatus,
+      pendingRequestId: pendingRequestId,
       pendingRequestKind: pendingRequestKind,
       blockedOnThreadWait:
           wire.nullable<bool>('blockedOnThreadWait', optional: true) ?? false,
@@ -181,6 +184,7 @@ final class T3ThreadShell {
     T3Wire wire, {
     T3RunStatus? activeRunStatus,
     T3RunStatus? latestRunStatus,
+    String? pendingRequestId,
     String? pendingRequestKind,
     bool blockedOnThreadWait = false,
     String? lastErrorClass,
@@ -226,6 +230,7 @@ final class T3ThreadShell {
       ),
       activeRunStatus: activeRunStatus,
       latestRunStatus: latestRunStatus,
+      pendingRequestId: pendingRequestId,
       pendingRequestKind: pendingRequestKind,
       blockedOnThreadWait: blockedOnThreadWait,
       lastErrorClass: lastErrorClass,
@@ -274,6 +279,7 @@ final class T3ThreadShell {
   final DateTime? settledAt;
   final T3RunStatus? activeRunStatus;
   final T3RunStatus? latestRunStatus;
+  final String? pendingRequestId;
   final String? pendingRequestKind;
   final bool blockedOnThreadWait;
   final String? lastErrorClass;

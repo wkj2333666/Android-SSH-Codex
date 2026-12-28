@@ -12,6 +12,7 @@ import 'package:android_ssh_codex/src/t3/controller/t3_app_controller.dart';
 import 'package:android_ssh_codex/src/t3/model/t3_server_config.dart';
 import 'package:android_ssh_codex/src/t3/transport/t3_attachment_uploader.dart';
 import 'package:android_ssh_codex/src/t3/transport/t3_http_auth_client.dart';
+import 'package:android_ssh_codex/src/t3/transport/t3_thread_notifications.dart';
 import 'package:android_ssh_codex/src/t3/ui/t3_app.dart';
 import 'package:android_ssh_codex/src/t3/ui/t3_thread_view.dart';
 import 'package:android_ssh_codex/src/t3/ui/t3_workspace_view.dart';
@@ -131,6 +132,44 @@ void main() {
     expect(find.text('SSH hosts'), findsOneWidget);
     await _tapTooltip(tester, 'Threads');
     expect(detail, findsOneWidget);
+  });
+
+  _testApp('opens the exact notification thread from the Hosts tab', (
+    tester,
+    server,
+  ) async {
+    await server.mountWorkspace(tester);
+    await _tapFinder(
+      tester,
+      find.widgetWithText(NavigationDestination, 'Hosts'),
+    );
+    final navigation = find.byType(NavigationBar);
+    expect(tester.widget<NavigationBar>(navigation).selectedIndex, 0);
+
+    const channel = T3ThreadNotifications.channel;
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      channel.name,
+      channel.codec.encodeMethodCall(
+        const MethodCall('openThread', {'threadId': 'thread-2'}),
+      ),
+      null,
+    );
+    await _finishAnimations(tester);
+    expect(server.controller.activeThreadId, 'thread-2');
+    expect(server.socket.payload(_subscribeThread)['threadId'], 'thread-2');
+
+    server.socket.chunk(_subscribeThread, [
+      _threadSnapshot(
+        id: 'thread-2',
+        title: 'Antigravity thread',
+        model: _antigravity,
+      ),
+    ]);
+    await _finishAnimations(tester);
+    expect(find.byType(T3ThreadView), findsOneWidget);
+    expect(find.text('Antigravity thread'), findsOneWidget);
+    await _tapTooltip(tester, 'Back to threads');
+    expect(tester.widget<NavigationBar>(navigation).selectedIndex, 1);
   });
 
   _testApp('filters project and recent threads and creates in a chosen project',

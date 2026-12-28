@@ -40,6 +40,7 @@ import '../transport/t3_attachment_uploader.dart';
 import '../transport/t3_errors.dart';
 import '../transport/t3_http_auth_client.dart';
 import '../transport/t3_remote_discovery.dart';
+import '../transport/t3_thread_notifications.dart';
 import '../transport/t3_tunnel_session.dart';
 import '../ui/widgets/t3_subagents_sheet.dart';
 
@@ -137,6 +138,7 @@ final class T3AppController extends ChangeNotifier {
     T3AttachmentUploader attachmentUploader = const T3AttachmentUploader(),
     T3UploadAttachmentFn? uploadAttachmentFn,
     T3AssetLoader? assetLoader,
+    T3ThreadNotifications? notifications,
     Future<List<ListeningPort>> Function(SshConnection)?
         discoverListeningPortsFn,
     DownloadWorker? downloadWorker,
@@ -162,6 +164,7 @@ final class T3AppController extends ChangeNotifier {
         _attachmentUploader = attachmentUploader,
         _uploadAttachment = uploadAttachmentFn ?? attachmentUploader.upload,
         _assetLoader = assetLoader ?? T3AssetLoader(),
+        _notifications = notifications ?? T3ThreadNotifications(),
         _discoverListeningPorts = discoverListeningPortsFn ??
             ((ssh) => discoverListeningPorts(ssh.client)),
         _openDownload = openDownloadFn ?? _openSavedDownload,
@@ -190,6 +193,8 @@ final class T3AppController extends ChangeNotifier {
   final T3AttachmentUploader _attachmentUploader;
   final T3UploadAttachmentFn _uploadAttachment;
   final T3AssetLoader _assetLoader;
+  final T3ThreadNotifications _notifications;
+  final _notificationDetector = T3NotificationDetector();
   final Future<List<ListeningPort>> Function(SshConnection)
       _discoverListeningPorts;
   final Future<void> Function(DownloadEntry) _openDownload;
@@ -239,6 +244,7 @@ final class T3AppController extends ChangeNotifier {
   T3ShellState _shellState = T3ShellState();
   bool _isShellStale = false;
   String? _activeThreadId;
+  String? _pendingNotificationThreadId;
   final _threadBackStack = <String>[];
   T3ThreadStreamState _activeThreadState = const T3ThreadStreamState();
   Object? _activeThreadError;
@@ -262,6 +268,7 @@ final class T3AppController extends ChangeNotifier {
   bool get isShellStale => _isShellStale;
   bool get isRefreshingShell => _isShellStale && _session?.shell != null;
   String? get activeThreadId => _activeThreadId;
+  T3ThreadNotifications get notifications => _notifications;
 
   T3ThreadShell? threadById(String id) {
     final projected = _activeThreadState.projection?.thread;
@@ -718,10 +725,15 @@ final class T3AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> restoreForegroundConnection(
-      {bool throwOnProbeError = true}) async {
+  Future<void> restoreForegroundConnection({
+    bool throwOnProbeError = true,
+  }) async {
     Diagnostics.record('t3.connection.foreground', {'phase': phase.name});
     _inBackground = false;
+    if (_activeThreadId case final id?) {
+      _notificationDetector.markDismissed(id);
+      unawaited(_cancelNotification(id));
+    }
     if (selectedHost == null ||
         _lastPrompt == null ||
         (phase == T3ConnectionPhase.disconnected && _lastError == null)) {
@@ -966,6 +978,10 @@ final class T3AppController extends ChangeNotifier {
       session.setup.dispose();
       _phase = T3ConnectionPhase.connected;
       _lastError = null;
+      // The shell snapshot can arrive while connection setup is finishing.
+      if (_shellState.snapshotSequence >= 0 && !_isShellStale) {
+        _openPendingNotificationThread();
+      }
       _changed();
     } catch (error) {
       if (_session == session) {
@@ -1209,18 +1225,67 @@ final class T3AppController extends ChangeNotifier {
     }
   }
 
+  Future<void> _showNotification(T3ThreadNotificationEvent event) async {
+    try {
+      await _notifications.show(event);
+    } catch (error) {
+      Diagnostics.record(
+        't3.notificationFailed',
+        Diagnostics.errorFields(error),
+      );
+    }
+  }
+
+  Future<void> _cancelNotification(String threadId) async {
+    try {
+      await _notifications.cancel(threadId);
+    } catch (error) {
+      Diagnostics.record(
+        't3.notificationFailed',
+        Diagnostics.errorFields(error),
+      );
+    }
+  }
+
+  void _openPendingNotificationThread() {
+    final threadId = _pendingNotificationThreadId;
+    if (threadId == null || !isConnected) return;
+    unawaited(
+      openThreadFromNotification(threadId).catchError((Object error) {
+        Diagnostics.record(
+          't3.notificationOpenFailed',
+          Diagnostics.errorFields(error),
+        );
+      }),
+    );
+  }
+
   void _subscribeShell(_T3Session session) {
     final sequence = _isShellStale ? -1 : _shellState.snapshotSequence;
     session.shell = _listen(
       session,
       session.rpc.subscribeShell(afterSequence: sequence < 0 ? null : sequence),
       (item) {
+        final previous = _shellState;
         _shellState = T3ShellReducer.apply(_shellState, item);
+        final transition = _notificationDetector.onShellTransition(
+          previous: previous,
+          next: _shellState,
+          activeThreadId: _activeThreadId,
+          inBackground: _inBackground,
+        );
+        for (final id in transition.cancelThreadIds) {
+          unawaited(_cancelNotification(id));
+        }
+        for (final event in transition.notify) {
+          unawaited(_showNotification(event));
+        }
         // Repository enrichment uses the snapshot envelope without replacing the lists.
         if (item['kind'] == 'snapshot' &&
             item['resolvedRepositoryIdentityRoots'] == null) {
           _isShellStale = false;
           _finishShellRefresh(session);
+          _openPendingNotificationThread();
         }
       },
       onFailure: (error) {
@@ -1436,6 +1501,16 @@ final class T3AppController extends ChangeNotifier {
     await _switchActiveThread(threadId);
   }
 
+  Future<void> openThreadFromNotification(String threadId) async {
+    if (threadId.trim().isEmpty) return;
+    if (isConnected) {
+      _pendingNotificationThreadId = null;
+      await selectThread(threadId);
+    } else {
+      _pendingNotificationThreadId = threadId;
+    }
+  }
+
   Future<void> openChildThread(String childThreadId) async {
     _requireConnection();
     final current = _activeThreadId;
@@ -1476,6 +1551,10 @@ final class T3AppController extends ChangeNotifier {
 
   Future<void> _switchActiveThread(String? threadId) async {
     final session = _requireConnection();
+    if (threadId != null) {
+      _notificationDetector.markDismissed(threadId);
+      unawaited(_cancelNotification(threadId));
+    }
     final revision = ++_threadRevision;
     final cancellation = _resetActiveThread(threadId);
     _changed();
@@ -1537,9 +1616,20 @@ final class T3AppController extends ChangeNotifier {
         afterSequence: sequence < 0 ? null : sequence,
       ),
       (item) {
-        final state = T3ThreadReducer.apply(_activeThreadState, item);
-        _activeThreadState = state;
+        final previous = _activeThreadState;
+        _activeThreadState = T3ThreadReducer.apply(previous, item);
         _activeThreadError = null;
+        final transition = _notificationDetector.onActiveThreadTransition(
+          previous: previous,
+          next: _activeThreadState,
+          inBackground: _inBackground,
+        );
+        for (final id in transition.cancelThreadIds) {
+          unawaited(_cancelNotification(id));
+        }
+        for (final event in transition.notify) {
+          unawaited(_showNotification(event));
+        }
       },
       onFailure: (error) {
         // The shell subscription and RPC lifecycle handle socket shutdown.
@@ -2215,6 +2305,7 @@ final class T3AppController extends ChangeNotifier {
   }
 
   void _resetProjections() {
+    _notificationDetector.reset();
     _threadBackStack.clear();
     _assetLoader.clearCache();
     _resumeEnvironmentId = null;

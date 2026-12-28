@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -62,6 +64,7 @@ class _T3AppState extends State<T3App> {
   void didUpdateWidget(T3App oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
+      _controller.notifications.detachOpenHandler();
       _controller.removeListener(_connectionChanged);
       if (oldWidget.controller == null) _controller.dispose();
       _initialize();
@@ -76,6 +79,17 @@ class _T3AppState extends State<T3App> {
             ? _T3Section.threads
             : _T3Section.hosts;
     _projectId = null;
+    final attach = controller.notifications.attachOpenHandler(
+      (threadId) => _openFromNotification(controller, threadId),
+    );
+    unawaited(
+      attach.catchError((Object error) {
+        Diagnostics.record(
+          't3.notificationAttachFailed',
+          Diagnostics.errorFields(error),
+        );
+      }),
+    );
     controller.addListener(_connectionChanged);
     controller.observeNetwork();
     try {
@@ -83,6 +97,20 @@ class _T3AppState extends State<T3App> {
     } catch (error) {
       _reportError('load SSH hosts', error, controller);
     }
+  }
+
+  void _openFromNotification(T3AppController controller, String threadId) {
+    if (!mounted || _controller != controller) return;
+    _selectSection(_T3Section.threads);
+    unawaited(
+      controller.openThreadFromNotification(threadId).catchError(
+            (Object error) => _reportError(
+              'open thread from notification',
+              error,
+              controller,
+            ),
+          ),
+    );
   }
 
   void _connectionChanged() {
@@ -207,6 +235,7 @@ class _T3AppState extends State<T3App> {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(_lifecycle);
+    _controller.notifications.detachOpenHandler();
     _controller.removeListener(_connectionChanged);
     if (widget.controller == null) _controller.dispose();
     super.dispose();

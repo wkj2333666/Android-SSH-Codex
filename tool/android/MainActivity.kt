@@ -47,8 +47,23 @@ class MainActivity : FlutterActivity() {
         super.onStop()
     }
 
+    private fun handleNotificationIntent(intent: Intent?) {
+        val threadId = intent?.getStringExtra(ThreadNotifications.EXTRA_OPEN_THREAD_ID) ?: return
+        if (threadId.isNotBlank()) {
+            intent.removeExtra(ThreadNotifications.EXTRA_OPEN_THREAD_ID)
+            ThreadNotifications.dispatchOpenThread(threadId)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNotificationIntent(intent)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        handleNotificationIntent(intent)
         attachmentPicker = AttachmentPicker(this)
         attachmentDownloads = AttachmentDownloads(this)
         pdfPageClient = PdfPageClient(applicationContext)
