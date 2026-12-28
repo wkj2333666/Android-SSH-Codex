@@ -274,6 +274,10 @@ void main() {
     expect(server.controller.shellState.threads.keys,
         unorderedEquals(['root', 'fork', 'subagent', 'side-chat', 'workflow']));
 
+    await _tapFinder(
+      tester,
+      find.byKey(const ValueKey(('t3-subagent-toggle', 'root'))),
+    );
     final search = _hint('Search threads');
     for (final mode in ['Projects', 'Threads']) {
       await _tapFinder(tester, _modeTab(mode));
@@ -410,8 +414,14 @@ void main() {
       },
     ]);
     await _finishAnimations(tester);
+    final toggle =
+        find.byKey(const ValueKey(('t3-subagent-toggle', 'thread-1')));
     final child = find.widgetWithText(ListTile, 'Running review');
     final parent = find.text('Codex thread');
+    expect(find.text('1 subagent · 1 running'), findsOneWidget);
+    expect(find.text('Running review'), findsNothing);
+
+    await _tapFinder(tester, toggle);
     expect(
       tester.getTopLeft(child).dy,
       greaterThan(tester.getTopLeft(parent).dy),
@@ -438,7 +448,72 @@ void main() {
     await tester.binding.handlePopRoute();
     await _finishAnimations(tester);
     expect(server.socket.payload(_subscribeThread)['threadId'], 'thread-1');
+    expect(server.controller.activeThreadId, 'thread-1');
     expect(find.byKey(const Key('t3-subagent-parent-bar')), findsNothing);
+  });
+
+  _testApp('bounds the wide sidebar viewport for 60 subagents', (
+    tester,
+    server,
+  ) async {
+    tester.view.physicalSize = const Size(800, 1000);
+    await server.mountWorkspace(tester);
+    final updatedAt = DateTime.parse(timestamp);
+    server.socket.chunk(_subscribeShell, [
+      for (var index = 1; index <= 60; index++)
+        {
+          'kind': 'thread.updated',
+          'sequence': 8 + index,
+          'location': 'active',
+          'thread': {
+            ..._subagentThread(
+              'subagent-$index',
+              'Subagent ${index.toString().padLeft(2, '0')}',
+              running: true,
+            ),
+            'updatedAt':
+                updatedAt.subtract(Duration(seconds: index)).toIso8601String(),
+          },
+        },
+    ]);
+    await _finishAnimations(tester);
+
+    final toggle =
+        find.byKey(const ValueKey(('t3-subagent-toggle', 'thread-1')));
+    final viewport =
+        find.byKey(const ValueKey(('t3-subagent-viewport', 'thread-1')));
+    final nextThread = find.text('Antigravity thread');
+    expect(find.text('60 subagents · 60 running'), findsOneWidget);
+    expect(viewport, findsNothing);
+    expect(find.text('Subagent 01'), findsNothing);
+    expect(find.byIcon(Icons.subdirectory_arrow_right), findsNothing);
+    expect(nextThread.hitTestable(), findsOneWidget);
+
+    await _tapFinder(tester, toggle);
+    expect(tester.getSize(viewport).height, lessThanOrEqualTo(260.0));
+    expect(nextThread.hitTestable(), findsOneWidget);
+    expect(
+      tester.getTopLeft(nextThread).dy,
+      greaterThan(tester.getBottomLeft(viewport).dy),
+    );
+
+    final lastChild = find.widgetWithText(ListTile, 'Subagent 60');
+    expect(lastChild, findsNothing);
+    await tester.scrollUntilVisible(
+      lastChild,
+      200,
+      scrollable: find.descendant(
+        of: viewport,
+        matching: find.byType(Scrollable),
+      ),
+    );
+    await _tapFinder(tester, lastChild);
+    expect(server.socket.payload(_subscribeThread)['threadId'], 'subagent-60');
+
+    await _tapFinder(tester, toggle);
+    expect(viewport, findsNothing);
+    expect(lastChild, findsNothing);
+    expect(nextThread.hitTestable(), findsOneWidget);
   });
 
   _testApp(
