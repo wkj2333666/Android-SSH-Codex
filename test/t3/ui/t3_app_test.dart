@@ -1921,6 +1921,59 @@ void main() {
     expect(find.text('ssh-bridge.remote_read'), findsOneWidget);
   });
 
+  _testApp('todo lists split work groups and show their steps immediately',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    await server.openExistingThread(tester, items: [
+      _reasoning('reason-1', 1),
+      {
+        ...turnItem('command_execution', id: 'command-1', ordinal: 2),
+        'input': 'flutter test',
+      },
+      {
+        ...turnItem('todo_list', id: 'todo-1', ordinal: 3),
+        'planId': 'plan-1',
+        'steps': [
+          {'id': 'step-1', 'text': 'Run tests', 'status': 'completed'},
+          {'id': 'step-2', 'text': 'Review output', 'status': 'running'},
+        ],
+      },
+      {
+        ...turnItem('dynamic_tool', id: 'tool-1', ordinal: 4),
+        'toolName': 'Read fixture',
+      },
+      {
+        ...turnItem('file_change', id: 'file-1', ordinal: 5),
+        'fileName': 'widget.dart',
+      },
+      _assistant('reply', 6, 'Done'),
+    ]);
+
+    final panels = find.byType(TimelineActivityPanel);
+    expect(panels, findsNWidgets(2));
+    expect(find.text('2 work events').hitTestable(), findsNWidgets(2));
+    expect(find.byKey(const Key('activity-viewport')), findsNothing);
+
+    final before = find.byKey(const ValueKey(('activity', 'reason-1')));
+    final after = find.byKey(const ValueKey(('activity', 'tool-1')));
+    final todo = find.byKey(const ValueKey(('thread-1', 'todo-1')));
+    expect(tester.widget<TimelineActivityPanel>(before).labels,
+        ['Reasoning', 'Command execution']);
+    expect(tester.widget<TimelineActivityPanel>(after).labels,
+        ['Read fixture', 'File change']);
+    expect(find.ancestor(of: todo, matching: panels), findsNothing);
+    expect(tester.getBottomLeft(before).dy,
+        lessThanOrEqualTo(tester.getTopLeft(todo).dy));
+    expect(tester.getBottomLeft(todo).dy,
+        lessThanOrEqualTo(tester.getTopLeft(after).dy));
+    for (final text in ['Todo list', '1/2', 'Run tests', 'Review output']) {
+      expect(
+        find.descendant(of: todo, matching: find.text(text)).hitTestable(),
+        findsOneWidget,
+      );
+    }
+  });
+
   _testApp('errors, interruptions and failed tools stay outside work groups',
       (tester, server) async {
     await server.mountWorkspace(tester);
