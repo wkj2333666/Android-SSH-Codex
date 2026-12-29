@@ -118,7 +118,6 @@ class T3TurnItemTile extends StatelessWidget {
         T3FileChangeItem() => ('File change', Icons.edit_document),
         T3FileSearchItem() => ('File search', Icons.find_in_page_outlined),
         T3WebSearchItem() => ('Web search', Icons.language),
-        T3TodoListItem() => ('Todo list', Icons.checklist),
         _ => null,
       };
 
@@ -276,29 +275,10 @@ class T3TurnItemTile extends StatelessWidget {
             if (result['snippet'] case final String snippet) Text(snippet),
           ],
         ]),
-      T3TodoListItem(:final steps, :final explanation) => _details([
-          if (explanation != null) Text(explanation),
-          for (final step in steps)
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: 8,
-              children: [
-                Icon(
-                  switch (step['status']) {
-                    'completed' => Icons.check_circle_outline,
-                    'running' => Icons.pending_outlined,
-                    'pending' => Icons.radio_button_unchecked,
-                    final status => throw StateError(
-                        'Unknown todo status $status',
-                      ),
-                  },
-                  size: 18,
-                  semanticLabel: step['status'] as String,
-                ),
-                Expanded(child: Text(step['text'] as String)),
-              ],
-            ),
-        ]),
+      T3TodoListItem() => _T3TodoListCard(
+          key: ValueKey((item.threadId, item.id)),
+          item: item,
+        ),
       T3SubagentItem() => _T3SubagentCard(
           key: ValueKey((item.threadId, item.id)),
           item: item,
@@ -899,6 +879,155 @@ class _T3SubagentCardState extends State<_T3SubagentCard> {
             ),
         ],
       ),
+    );
+  }
+}
+
+class _T3TodoListCard extends StatefulWidget {
+  const _T3TodoListCard({required this.item, super.key});
+
+  final T3TodoListItem item;
+
+  @override
+  State<_T3TodoListCard> createState() => _T3TodoListCardState();
+}
+
+class _T3TodoListCardState extends State<_T3TodoListCard> {
+  bool _expanded = true;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final mutedStyle =
+        theme.textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant);
+    final item = widget.item;
+    final title = item.title?.trim() ?? '';
+    final explanation = item.explanation;
+    final steps = item.steps;
+    final completedCount =
+        steps.where((step) => step['status'] == 'completed').length;
+    final preview = _expanded
+        ? null
+        : steps.where((step) => step['status'] == 'running').firstOrNull ??
+            steps.where((step) => step['status'] == 'pending').firstOrNull;
+
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
+            onTap: () => setState(() => _expanded = !_expanded),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                spacing: 8,
+                children: [
+                  Icon(Icons.checklist, size: 18, color: colors.primary),
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          title.isEmpty ? 'Todo list' : title,
+                          style: theme.textTheme.titleSmall,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        if (preview != null)
+                          Text(
+                            preview['text'] as String,
+                            style: mutedStyle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (steps.isNotEmpty)
+                    Text(
+                      '$completedCount/${steps.length}',
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: completedCount == steps.length
+                            ? colors.primary
+                            : colors.onSurfaceVariant,
+                      ),
+                    ),
+                  Tooltip(
+                    message:
+                        _expanded ? 'Collapse todo list' : 'Expand todo list',
+                    child: Icon(
+                      _expanded ? Icons.expand_less : Icons.expand_more,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (steps.isNotEmpty)
+            LinearProgressIndicator(
+              value: completedCount / steps.length,
+              minHeight: 2,
+            ),
+          if (_expanded)
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 280),
+              child: SingleChildScrollView(
+                primary: false,
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 8,
+                  children: [
+                    if (explanation != null && explanation.trim().isNotEmpty)
+                      Text(explanation, style: mutedStyle)
+                    else if (steps.isEmpty)
+                      Text('No tasks', style: theme.textTheme.bodySmall),
+                    for (final step in steps) _stepRow(step, theme),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _stepRow(Map<String, Object?> step, ThemeData theme) {
+    final colors = theme.colorScheme;
+    final bodyStyle = theme.textTheme.bodyMedium;
+    final status = step['status'];
+    final (icon, color, style) = switch (status) {
+      'completed' => (
+          Icons.check_circle_outline,
+          colors.primary,
+          bodyStyle?.copyWith(
+            color: colors.onSurfaceVariant,
+            decoration: TextDecoration.lineThrough,
+          ),
+        ),
+      'running' => (
+          Icons.pending_outlined,
+          colors.tertiary,
+          bodyStyle?.copyWith(fontWeight: FontWeight.w600),
+        ),
+      'pending' => (
+          Icons.radio_button_unchecked,
+          colors.onSurfaceVariant,
+          bodyStyle
+        ),
+      _ => throw StateError('Unknown todo status $status'),
+    };
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: 8,
+      children: [
+        Icon(icon, size: 18, color: color, semanticLabel: status as String),
+        Expanded(child: Text(step['text'] as String, style: style)),
+      ],
     );
   }
 }

@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 't3_errors.dart';
 
-const t3AndroidClientAppVersion = '0.5.10';
+const t3AndroidClientAppVersion = '0.5.11';
 
 const _protocolVersion = 2;
 const _protocolHeader = 'x-t3-orchestration-protocol';

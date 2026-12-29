@@ -257,7 +257,7 @@ void main() {
       wsTicket: 'rpc-ticket',
     );
 
-    expect(t3AndroidClientAppVersion, '0.5.10');
+    expect(t3AndroidClientAppVersion, '0.5.11');
     expect(uri.queryParameters['clientAppVersion'], t3AndroidClientAppVersion);
   });
 

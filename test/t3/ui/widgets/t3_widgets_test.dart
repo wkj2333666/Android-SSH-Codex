@@ -1028,18 +1028,6 @@ void main() {
       'Web search',
       find.text('Flutter documentation'),
     ),
-    (
-      _item('todo_list', {
-        'planId': 'plan-1',
-        'steps': [
-          {'id': 'step-1', 'text': 'Run tests', 'status': 'completed'},
-          {'id': 'step-2', 'text': 'Review output', 'status': 'running'},
-          {'id': 'step-3', 'text': 'Report results', 'status': 'pending'},
-        ],
-      }),
-      'Todo list',
-      find.text('Run tests'),
-    ),
   ];
 
   for (final (item, label, detail) in toolItems) {
@@ -1061,6 +1049,175 @@ void main() {
       expect(detail, findsNothing);
     });
   }
+
+  const todoSteps = [
+    {'id': 'step-1', 'text': 'Run tests', 'status': 'completed'},
+    {'id': 'step-2', 'text': 'Report results', 'status': 'pending'},
+    {'id': 'step-3', 'text': 'Review output', 'status': 'running'},
+  ];
+  T3TurnItem todoList([Map<String, Object?> fields = const {}]) =>
+      _item('todo_list', {'planId': 'plan-1', 'steps': todoSteps, ...fields});
+
+  test('todo lists stay outside work groups for every item status', () {
+    for (final status in [
+      'pending',
+      'running',
+      'completed',
+      'failed',
+      'cancelled',
+      'interrupted',
+    ]) {
+      expect(
+        T3TurnItemTile.groupedActivityLabel(
+          todoList({'status': status, 'title': 'Test checklist'}),
+        ),
+        isNull,
+        reason: 'todo_list $status',
+      );
+    }
+  });
+
+  testWidgets('todo cards show checklist progress and steps by default',
+      (tester) async {
+    final item = todoList();
+    await _pumpCard(tester, T3TurnItemTile(item: item));
+
+    final card = find.byKey(ValueKey((item.threadId, item.id)));
+    final theme = Theme.of(tester.element(card));
+    final colors = theme.colorScheme;
+    expect(
+        find.descendant(of: card, matching: find.byType(Card)), findsOneWidget);
+    expect(find.byType(ExpansionTile), findsNothing);
+    expect(find.text('Todo list').hitTestable(), findsOneWidget);
+    expect(find.byTooltip('Collapse todo list'), findsOneWidget);
+    final checklist = tester.widget<Icon>(find.byIcon(Icons.checklist));
+    expect(checklist.size, 18);
+    expect(checklist.color, colors.primary);
+    expect(tester.widget<Text>(find.text('1/3')).style?.color,
+        colors.onSurfaceVariant);
+    final progress = tester
+        .widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator));
+    expect(progress.value, 1 / 3);
+    expect(progress.minHeight, 2);
+
+    for (final (text, status, data, color) in [
+      ('Run tests', 'completed', Icons.check_circle_outline, colors.primary),
+      ('Review output', 'running', Icons.pending_outlined, colors.tertiary),
+      (
+        'Report results',
+        'pending',
+        Icons.radio_button_unchecked,
+        colors.onSurfaceVariant
+      ),
+    ]) {
+      expect(find.text(text).hitTestable(), findsOneWidget);
+      final icon = tester.widget<Icon>(find.byIcon(data).hitTestable());
+      expect(icon.size, 18);
+      expect(icon.semanticLabel, status);
+      expect(icon.color, color);
+    }
+    final completedStyle = tester.widget<Text>(find.text('Run tests')).style!;
+    expect(completedStyle.color, colors.onSurfaceVariant);
+    expect(completedStyle.decoration, TextDecoration.lineThrough);
+    expect(tester.widget<Text>(find.text('Review output')).style?.fontWeight,
+        FontWeight.w600);
+    expect(tester.widget<Text>(find.text('Report results')).style,
+        theme.textTheme.bodyMedium);
+
+    await _pumpCard(
+      tester,
+      T3TurnItemTile(
+        item: todoList({
+          'title': '  Release checklist  ',
+          'explanation': 'Verify the release before publishing.',
+        }),
+      ),
+    );
+    expect(find.text('Release checklist').hitTestable(), findsOneWidget);
+    expect(find.text('Verify the release before publishing.').hitTestable(),
+        findsOneWidget);
+  });
+
+  testWidgets('todo cards collapse to a running or pending step preview',
+      (tester) async {
+    await _pumpCard(tester, T3TurnItemTile(item: todoList()));
+
+    await _tap(tester, find.text('Todo list'));
+    expect(find.byTooltip('Expand todo list'), findsOneWidget);
+    expect(find.byType(SingleChildScrollView), findsNothing);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    expect(find.text('Run tests'), findsNothing);
+    expect(find.text('Report results'), findsNothing);
+    final preview = tester.widget<Text>(find.text('Review output'));
+    expect(preview.maxLines, 1);
+    expect(preview.overflow, TextOverflow.ellipsis);
+
+    await _pumpCard(
+      tester,
+      T3TurnItemTile(
+        item: todoList({
+          'steps': [
+            ...todoSteps.take(2),
+            {...todoSteps.last, 'status': 'completed'},
+          ],
+        }),
+      ),
+    );
+    expect(find.text('Report results').hitTestable(), findsOneWidget);
+    expect(find.text('Review output'), findsNothing);
+
+    await _tap(tester, find.byTooltip('Expand todo list'));
+    expect(find.byTooltip('Collapse todo list'), findsOneWidget);
+    for (final step in todoSteps) {
+      expect(find.text(step['text']!).hitTestable(), findsOneWidget);
+    }
+  });
+
+  testWidgets('empty todo cards show an explanation or empty state',
+      (tester) async {
+    for (final (explanation, body) in [
+      ('  ', 'No tasks'),
+      ('Awaiting the next run.', 'Awaiting the next run.'),
+    ]) {
+      await _pumpCard(
+        tester,
+        T3TurnItemTile(
+          item: todoList(
+              {'title': '  ', 'steps': [], 'explanation': explanation}),
+        ),
+      );
+      expect(find.text('Todo list').hitTestable(), findsOneWidget);
+      expect(find.text(body).hitTestable(), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+    }
+    expect(find.text('No tasks'), findsNothing);
+  });
+
+  testWidgets('long todo lists scroll within a bounded card', (tester) async {
+    await _pumpCard(
+      tester,
+      T3TurnItemTile(
+        item: todoList({
+          'steps': [
+            for (var i = 1; i <= 25; i++)
+              {'id': 'step-$i', 'text': 'Task $i', 'status': 'pending'},
+          ],
+        }),
+      ),
+    );
+
+    final viewport = find.byType(SingleChildScrollView);
+    expect(tester.widget<SingleChildScrollView>(viewport).primary, isFalse);
+    expect(tester.getSize(viewport).height, lessThanOrEqualTo(280));
+    final scrollable = tester.state<ScrollableState>(
+      find.descendant(of: viewport, matching: find.byType(Scrollable)),
+    );
+    expect(scrollable.position.maxScrollExtent, greaterThan(0));
+    scrollable.position.jumpTo(scrollable.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(find.text('Task 25').hitTestable(), findsOneWidget);
+    expect(find.text('Todo list').hitTestable(), findsOneWidget);
+  });
 
   testWidgets('long tool output scrolls inside its timeline row',
       (tester) async {
