@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'app_controller.dart';
@@ -28,6 +30,7 @@ class _AndroidSshCodexAppState extends State<AndroidSshCodexApp> {
   void initState() {
     super.initState();
     widget.controller.observeNetwork();
+    _attachNotificationHandler();
     _lifecycle = ConnectionLifecycle(
       onBackground: () => widget.controller.enterBackground(),
       onForeground: () => widget.controller.restoreForegroundConnection(),
@@ -36,7 +39,44 @@ class _AndroidSshCodexAppState extends State<AndroidSshCodexApp> {
   }
 
   @override
+  void didUpdateWidget(AndroidSshCodexApp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.notifications.detachOpenHandler();
+      _attachNotificationHandler();
+    }
+  }
+
+  void _attachNotificationHandler() {
+    final controller = widget.controller;
+    final attach = controller.notifications.attachOpenHandler(
+      (threadId) => _openFromNotification(controller, threadId),
+    );
+    unawaited(
+      attach.catchError((Object error) {
+        Diagnostics.record(
+          'codex.notificationAttachFailed',
+          Diagnostics.errorFields(error),
+        );
+      }),
+    );
+  }
+
+  void _openFromNotification(AppController controller, String threadId) {
+    if (!mounted || widget.controller != controller) return;
+    unawaited(
+      controller.openTaskFromNotification(threadId).catchError((Object error) {
+        Diagnostics.record(
+          'codex.notificationOpenFailed',
+          Diagnostics.errorFields(error),
+        );
+      }),
+    );
+  }
+
+  @override
   void dispose() {
+    widget.controller.notifications.detachOpenHandler();
     WidgetsBinding.instance.removeObserver(_lifecycle);
     super.dispose();
   }
