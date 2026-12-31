@@ -23,6 +23,7 @@ import 'protocol/foreground_probe.dart';
 import 'protocol/json_rpc_client.dart';
 import 'protocol/rpc_transport.dart';
 import 'protocol/websocket_rpc_transport.dart';
+import 'task_notifications.dart';
 import 'tasks/task_catalog.dart';
 import 'tasks/task_draft.dart';
 import 'tasks/turn_settings.dart';
@@ -179,25 +180,32 @@ bool requiresThreadResumeForSend({required bool subscribed}) => !subscribed;
 bool requiresThreadResumeForSteer({required bool subscribed}) => !subscribed;
 
 final class AppController extends ChangeNotifier {
-  AppController({required ProfileStore store})
+  AppController({required ProfileStore store, TaskNotifications? notifications})
       : _store = store,
         _connector = SshConnector(store),
+        _notifications = notifications ?? TaskNotifications(),
         _openTestTransport = null;
 
   @visibleForTesting
   AppController.withRpcTransportForTesting({
     required ProfileStore store,
     required Future<RpcTransport> Function(HostProfile) openTransport,
+    TaskNotifications? notifications,
   })  : _store = store,
         _connector = SshConnector(store),
+        _notifications = notifications ?? TaskNotifications(),
         _openTestTransport = openTransport;
 
   factory AppController.memory({
     List<TaskSnapshot> cachedTasks = const [],
     List<RemoteModel> cachedModels = const [],
     ProfileStore? store,
+    TaskNotifications? notifications,
   }) {
-    final controller = AppController(store: store ?? MemoryProfileStore());
+    final controller = AppController(
+      store: store ?? MemoryProfileStore(),
+      notifications: notifications,
+    );
     controller._workspaceLoaded = true;
     controller._models = cachedModels;
     controller._taskReducer.applyRefresh(
@@ -216,9 +224,13 @@ final class AppController extends ChangeNotifier {
     ProfileStore? store,
     String hostId = 'test',
     Future<String> Function()? createAnonymousWorkspace,
+    TaskNotifications? notifications,
   }) {
-    final controller =
-        AppController.memory(cachedTasks: cachedTasks, store: store);
+    final controller = AppController.memory(
+      cachedTasks: cachedTasks,
+      store: store,
+      notifications: notifications,
+    );
     controller._rpc = rpc;
     controller._testCreateAnonymousWorkspace = createAnonymousWorkspace;
     controller._api = CodexRemoteApi(rpc);
@@ -230,10 +242,23 @@ final class AppController extends ChangeNotifier {
       (event) =>
           controller._handleNotification(controller._connectionAttempt, event),
     );
+    controller._requestSubscription = rpc.serverRequests.listen(
+      (request) => controller._handleServerRequest(
+        controller._connectionAttempt,
+        request,
+      ),
+    );
     return controller;
   }
   final SshConnector _connector;
   final Future<RpcTransport> Function(HostProfile)? _openTestTransport;
+  final TaskNotifications _notifications;
+  final TaskNotificationDetector _notificationDetector =
+      TaskNotificationDetector();
+  String? _pendingNotificationTaskId;
+  bool _hasRefreshedTasks = false;
+
+  TaskNotifications get notifications => _notifications;
   Future<String> Function()? _testCreateAnonymousWorkspace;
   final ConnectionKeepAlive _keepAlive = ConnectionKeepAlive();
   bool _connectionWantsKeepAlive = false;
@@ -709,6 +734,7 @@ final class AppController extends ChangeNotifier {
     if (_section == section) return;
     _clearPrediction();
     _section = section;
+    _dismissViewedTaskNotification();
     notifyListeners();
   }
 
@@ -722,6 +748,8 @@ final class AppController extends ChangeNotifier {
   Future<void> deleteProfile(String id) async {
     if (_selectedHostId == id) await disconnect();
     if (_workspaceHostId == id) {
+      _pendingNotificationTaskId = null;
+      _resetTaskNotifications();
       _workspaceHostId = null;
       _models = const [];
       _projects = const [];
@@ -771,6 +799,8 @@ final class AppController extends ChangeNotifier {
     _agentDeltaBatcher.clear();
     _epoch = _taskReducer.beginConnection(clearTasks: !preserveWorkspace);
     if (!preserveWorkspace) {
+      if (_workspaceHostId != null) _pendingNotificationTaskId = null;
+      _resetTaskNotifications();
       _models = const [];
       _projects = const [];
       _storedProjects = const [];
@@ -1010,7 +1040,9 @@ final class AppController extends ChangeNotifier {
     if (!isCurrent()) return;
     unawaited(refreshTasks(resetPages: true));
     if (!isCurrent()) return;
-    if ((reconnecting || preserveWorkspace) &&
+    if (_pendingNotificationTaskId != null) {
+      _openPendingNotificationTask();
+    } else if ((reconnecting || preserveWorkspace) &&
         !_historyLoadState.isInitialLoading) {
       unawaited(_reloadSelectedTask());
     }
@@ -1212,6 +1244,7 @@ final class AppController extends ChangeNotifier {
       'keepAliveCached': _keepAlive.isEnabled,
     });
     _inBackground = false;
+    _dismissViewedTaskNotification();
     _expediteReconnect = true;
     final profile =
         _profiles.where((profile) => profile.id == _selectedHostId).firstOrNull;
@@ -1364,12 +1397,33 @@ final class AppController extends ChangeNotifier {
             for (final task in projectPage.tasks) task.id: task,
         };
         final loadedByUs = _interactiveThreadIds;
+        final previousTasks = _taskReducer.state.tasks;
         _taskReducer.applyRefresh(
           token,
           snapshots.values.toList(growable: false),
           loadedByUs,
           retainExisting: true,
         );
+        final nextTasks = _taskReducer.state.tasks;
+        // The reducer retains cached tasks across pages. A complete listing
+        // can also tell the detector which cached tasks have disappeared.
+        final alerts = _notificationDetector.onTasksRefreshed(
+          previous: previousTasks,
+          next: unassignedPage.nextCursor == null
+              ? {for (final id in snapshots.keys) id: nextTasks[id]!}
+              : nextTasks,
+          initialized: _hasRefreshedTasks,
+          activeTaskId: _selectedTaskId,
+          viewingTasks: _section == AppSection.tasks,
+          inBackground: _inBackground,
+        );
+        _hasRefreshedTasks = true;
+        for (final id in alerts.cancelThreadIds) {
+          unawaited(_cancelNotification(id));
+        }
+        for (final alert in alerts.notify) {
+          unawaited(_showNotification(alert));
+        }
         if (projectPage == null) {
           _taskCatalog.clearProjectPage();
         } else if (shouldResetPages) {
@@ -1437,12 +1491,48 @@ final class AppController extends ChangeNotifier {
   }
 
   Future<void> selectTask(String taskId) async {
+    _notificationDetector.markDismissed(taskId);
+    unawaited(_cancelNotification(taskId));
     if (_selectedTaskId != taskId) _clearPrediction();
     _selectedTaskId = taskId;
     _section = AppSection.tasks;
     _historyLoadState.clear();
     notifyListeners();
     await _loadInitialTaskContext(taskId);
+  }
+
+  Future<void> openTaskFromNotification(String taskId) async {
+    if (taskId.trim().isEmpty) return;
+    if (_section != AppSection.tasks) {
+      _section = AppSection.tasks;
+      notifyListeners();
+    }
+    if (isConnected) {
+      _pendingNotificationTaskId = null;
+      if (!_taskReducer.state.tasks.containsKey(taskId)) {
+        _taskReducer.applyEvent(
+          _epoch,
+          TaskEvent.statusChanged(taskId, TaskStatus.unknown),
+        );
+      }
+      await selectTask(taskId);
+    } else {
+      _pendingNotificationTaskId = taskId;
+    }
+  }
+
+  void _openPendingNotificationTask() {
+    final taskId = _pendingNotificationTaskId;
+    if (taskId == null || !isConnected) return;
+    _pendingNotificationTaskId = null;
+    unawaited(
+      openTaskFromNotification(taskId).catchError((Object error) {
+        Diagnostics.record(
+          'codex.notificationOpenFailed',
+          Diagnostics.errorFields(error),
+        );
+      }),
+    );
   }
 
   void clearSelectedTask() {
@@ -3247,7 +3337,12 @@ final class AppController extends ChangeNotifier {
     final epoch = _epoch;
     await api.archiveThread(id, archived: archived);
     if (api != _api || epoch != _epoch) return;
-    if (archived && _selectedTaskId == id) clearSelectedTask();
+    if (archived) {
+      if (_notificationDetector.onTaskViewed(id)) {
+        unawaited(_cancelNotification(id));
+      }
+      if (_selectedTaskId == id) clearSelectedTask();
+    }
     // Rebuild catalog pages so a removed task cannot survive a head merge.
     await refreshTasks(resetPages: true);
   }
@@ -3326,7 +3421,74 @@ final class AppController extends ChangeNotifier {
     _approvals = _approvals
         .where((item) => item.requestId != approval.requestId)
         .toList(growable: false);
+    if (approval.threadId.isNotEmpty) {
+      _dismissResolvedRequest(approval.threadId);
+    }
     notifyListeners();
+  }
+
+  Future<void> _showNotification(TaskNotificationEvent event) async {
+    try {
+      await _notifications.show(event);
+    } catch (error) {
+      Diagnostics.record(
+        'codex.notificationFailed',
+        Diagnostics.errorFields(error),
+      );
+    }
+  }
+
+  Future<void> _cancelNotification(String threadId) async {
+    try {
+      await _notifications.cancel(threadId);
+    } catch (error) {
+      Diagnostics.record(
+        'codex.notificationFailed',
+        Diagnostics.errorFields(error),
+      );
+    }
+  }
+
+  void _cancelAllTrackedNotifications() {
+    final threadIds =
+        _notificationDetector.takeAllActiveNotificationThreadIds();
+    for (final id in threadIds) {
+      unawaited(_cancelNotification(id));
+    }
+  }
+
+  void _resetTaskNotifications() {
+    _cancelAllTrackedNotifications();
+    _notificationDetector.reset();
+    _hasRefreshedTasks = false;
+  }
+
+  void _dismissViewedTaskNotification() {
+    final id = _selectedTaskId;
+    if (!_inBackground &&
+        _section == AppSection.tasks &&
+        id != null &&
+        _notificationDetector.onTaskViewed(id)) {
+      unawaited(_cancelNotification(id));
+    }
+  }
+
+  bool _hasPendingRequestsForThread(String threadId) =>
+      _approvals.any((approval) => approval.threadId == threadId) ||
+      _userInputRequests.any((request) => request.threadId == threadId);
+
+  void _dismissResolvedRequest(String threadId) {
+    if (_notificationDetector.onRequestsRemaining(
+      threadId,
+      hasPendingRequests: _hasPendingRequestsForThread(threadId),
+    )) {
+      unawaited(_cancelNotification(threadId));
+    }
+  }
+
+  String _taskTitleForNotification(String threadId) {
+    final title = _taskReducer.state.tasks[threadId]?.title.trim();
+    return title == null || title.isEmpty ? 'Task $threadId' : title;
   }
 
   Future<void> _ensureThreadSubscribed(
@@ -3463,6 +3625,9 @@ final class AppController extends ChangeNotifier {
       _approvals = _approvals
           .where((r) => r.requestId != id || r.threadId != threadId)
           .toList();
+      if (threadId is String && threadId.isNotEmpty) {
+        _dismissResolvedRequest(threadId);
+      }
       notifyListeners();
       return;
     }
@@ -3488,8 +3653,16 @@ final class AppController extends ChangeNotifier {
       _turnIssues.record(threadId, issue,
           popup: _selectedTaskId == threadId && _section == AppSection.tasks);
     }
+    if (method == 'thread/archived' &&
+        threadId != null &&
+        _notificationDetector.onTaskViewed(threadId)) {
+      unawaited(_cancelNotification(threadId));
+    }
     var activeTurnChanged = false;
     if (notification.method == 'turn/started') {
+      if (threadId != null && _notificationDetector.onTurnStarted(threadId)) {
+        unawaited(_cancelNotification(threadId));
+      }
       final turn = notification.params['turn'];
       final turnId = turn is Map ? turn['id'] as String? : null;
       if (threadId != null && turnId != null) {
@@ -3503,6 +3676,19 @@ final class AppController extends ChangeNotifier {
       final activeTurn = _activeTurnIds[threadId];
       activeTurnChanged = _activeTurnIds.remove(threadId) != null;
       final turn = params['turn'];
+      if (event?.status case final status?) {
+        final alert = _notificationDetector.onTurnCompleted(
+          threadId: threadId,
+          status: status,
+          taskTitle: _taskTitleForNotification(threadId),
+          turnId: turn is Map ? turn['id'] as String? : null,
+          issue: issue,
+          activeTaskId: _selectedTaskId,
+          viewingTasks: _section == AppSection.tasks,
+          inBackground: _inBackground,
+        );
+        if (alert != null) unawaited(_showNotification(alert));
+      }
       if (_selectedTaskId == threadId) _predictionRevision++;
       if (turn is Map &&
           turn['status'] == 'completed' &&
@@ -3512,6 +3698,16 @@ final class AppController extends ChangeNotifier {
       }
       unawaited(refreshTasks());
       unawaited(_flushQueuedPrompt(threadId));
+    } else if (issue != null && threadId != null) {
+      final alert = _notificationDetector.onTurnIssue(
+        threadId: threadId,
+        issue: issue,
+        taskTitle: _taskTitleForNotification(threadId),
+        activeTaskId: _selectedTaskId,
+        viewingTasks: _section == AppSection.tasks,
+        inBackground: _inBackground,
+      );
+      if (alert != null) unawaited(_showNotification(alert));
     }
     if ((threadId != null && issue != null) ||
         hasRemoteNotificationVisibleChange(
@@ -3531,13 +3727,23 @@ final class AppController extends ChangeNotifier {
     if (attempt != _connectionAttempt) return;
     if (request.method == 'item/tool/requestUserInput') {
       if (_userInputRequests.any((r) => r.id == request.id)) return;
+      final UserInputRequest input;
       try {
-        final input = UserInputRequest(request);
-        _userInputRequests = [..._userInputRequests, input];
-        notifyListeners();
+        input = UserInputRequest(request);
       } catch (_) {
         _rpc?.respondError(request.id, -32602, 'Invalid user input request');
+        return;
       }
+      _userInputRequests = [..._userInputRequests, input];
+      final alert = _notificationDetector.onUserInputRequested(
+        input,
+        taskTitle: _taskTitleForNotification(input.threadId),
+        activeTaskId: _selectedTaskId,
+        viewingTasks: _section == AppSection.tasks,
+        inBackground: _inBackground,
+      );
+      if (alert != null) unawaited(_showNotification(alert));
+      notifyListeners();
       return;
     }
     if (!request.method.contains('requestApproval')) {
@@ -3546,6 +3752,14 @@ final class AppController extends ChangeNotifier {
     }
     final approval = CodexRemoteApi.parseApproval(request);
     _approvals = [..._approvals, approval];
+    final alert = _notificationDetector.onApprovalRequested(
+      approval,
+      taskTitle: _taskTitleForNotification(approval.threadId),
+      activeTaskId: _selectedTaskId,
+      viewingTasks: _section == AppSection.tasks,
+      inBackground: _inBackground,
+    );
+    if (alert != null) unawaited(_showNotification(alert));
     notifyListeners();
   }
 
@@ -3570,11 +3784,14 @@ final class AppController extends ChangeNotifier {
     }
     _userInputRequests =
         _userInputRequests.where((r) => !identical(r, request)).toList();
+    _dismissResolvedRequest(request.threadId);
     notifyListeners();
   }
 
   Future<void> disconnect() async {
     cancelDownload();
+    _pendingNotificationTaskId = null;
+    _resetTaskNotifications();
     Diagnostics.record('connection.userDisconnect');
     _expediteReconnect = false;
     final attempt = ++_connectionAttempt;
