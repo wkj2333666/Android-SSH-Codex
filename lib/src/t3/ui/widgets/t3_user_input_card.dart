@@ -195,6 +195,8 @@ class _T3UserInputCardState extends State<T3UserInputCard> {
     final runtimeRequest = widget.runtimeRequest;
     final request =
         runtimeRequest?.id == item.requestId ? runtimeRequest : null;
+    final recordedAnswers =
+        item.questionAnswer?['answers'] as Map<String, Object?>?;
     final pending = request?.status == T3RuntimeRequestStatus.pending;
     final questions = item.questions.map(_Question.new).toList();
     final onRespond = widget.onRespond;
@@ -266,7 +268,8 @@ class _T3UserInputCardState extends State<T3UserInputCard> {
               ),
               for (final question in questions) ...[
                 Text(question.prompt),
-                if (question.answerLabel(request?.answers?[question.id])
+                if (question.answerLabel(request?.answers?[question.id] ??
+                        recordedAnswers?[question.id])
                     case final answer?)
                   Text(answer, style: theme.textTheme.bodyMedium),
               ],

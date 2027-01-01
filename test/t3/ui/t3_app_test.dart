@@ -10,6 +10,7 @@ import 'package:android_ssh_codex/src/profiles/host_profile.dart';
 import 'package:android_ssh_codex/src/profiles/profile_store.dart';
 import 'package:android_ssh_codex/src/t3/controller/t3_app_controller.dart';
 import 'package:android_ssh_codex/src/t3/model/t3_server_config.dart';
+import 'package:android_ssh_codex/src/t3/model/t3_turn_item.dart';
 import 'package:android_ssh_codex/src/t3/transport/t3_attachment_uploader.dart';
 import 'package:android_ssh_codex/src/t3/transport/t3_http_auth_client.dart';
 import 'package:android_ssh_codex/src/t3/transport/t3_thread_notifications.dart';
@@ -25,6 +26,7 @@ import 'package:android_ssh_codex/src/t3/ui/widgets/t3_provider_badge.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_queue_panel.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_subagents_sheet.dart';
 import 'package:android_ssh_codex/src/t3/ui/widgets/t3_turn_item_tile.dart';
+import 'package:android_ssh_codex/src/t3/ui/widgets/t3_user_input_card.dart';
 import 'package:android_ssh_codex/src/transport/download_queue.dart';
 import 'package:android_ssh_codex/src/transport/ssh_connector.dart';
 import 'package:android_ssh_codex/src/ui/widgets/new_session_dialog.dart';
@@ -1919,6 +1921,181 @@ void main() {
     expect(find.byType(T3TurnItemTile), findsOneWidget);
     await _tap(tester, '4 work events');
     expect(find.text('ssh-bridge.remote_read'), findsOneWidget);
+  });
+
+  _testApp('sent Markdown and rendered HTML split adjacent work panels',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    const message = '**Checks passed**';
+    await server.openExistingThread(tester, items: [
+      _reasoning('reason', 1),
+      {
+        ...turnItem('dynamic_tool', id: 'sent', ordinal: 2),
+        'toolName': 'mcp__t3-code__send_to_user',
+        'output': {
+          'content': [
+            {
+              'type': 'text',
+              'text': jsonEncode({'sentMessage': message})
+            },
+          ],
+        },
+      },
+      {
+        ...turnItem('command_execution', id: 'command', ordinal: 3),
+        'input': 'flutter test',
+      },
+      {
+        ...turnItem('dynamic_tool', id: 'html', ordinal: 4),
+        'toolName': 'html_render',
+        'output': {
+          'htmlRender': {
+            'attachmentId': 'html-1',
+            'title': 'Test report',
+            'height': 250
+          },
+        },
+      },
+      {
+        ...turnItem('file_change', id: 'file', ordinal: 5),
+        'fileName': 'test.dart',
+      },
+    ]);
+
+    final panels = find.byType(TimelineActivityPanel);
+    expect(panels, findsNWidgets(3));
+    expect(find.text('1 work event'), findsNWidgets(3));
+    final bubble = find.byType(TimelineMessageBubble);
+    expect(tester.widget<TimelineMessageBubble>(bubble).copyableText, message);
+    final markdown =
+        find.descendant(of: bubble, matching: find.byType(MarkdownBody));
+    expect(
+        find
+            .descendant(
+                of: markdown,
+                matching: find.text('Checks passed', findRichText: true))
+            .hitTestable(),
+        findsOneWidget);
+    expect(find.text('Rendered HTML preview').hitTestable(), findsOneWidget);
+    expect(find.text('Open in T3 Web UI'), findsOneWidget);
+    final report = find.text('Test report');
+    expect(find.ancestor(of: bubble, matching: panels), findsNothing);
+    expect(find.ancestor(of: report, matching: panels), findsNothing);
+    final rows = [
+      find.byKey(const ValueKey(('activity', 'reason'))),
+      bubble,
+      find.byKey(const ValueKey(('activity', 'command'))),
+      report,
+      find.byKey(const ValueKey(('activity', 'file'))),
+    ];
+    for (var i = 1; i < rows.length; i++) {
+      expect(tester.getBottomLeft(rows[i - 1]).dy,
+          lessThanOrEqualTo(tester.getTopLeft(rows[i]).dy));
+    }
+  });
+
+  _testApp(
+      'queue and recorded answer stay visible once while cancelled rows disappear',
+      (tester, server) async {
+    await server.mountWorkspace(tester);
+    final snapshot = _threadSnapshot(queuedRun: true, items: [
+      {
+        ..._assistant('blank', 1, ''),
+        'status': 'cancelled',
+      },
+      {
+        ...turnItem('run_interrupt_request', id: 'interrupt', ordinal: 3),
+        'status': 'cancelled',
+        'message': 'Stale interruption',
+      },
+      {
+        ...turnItem('user_input_request', id: 'question', ordinal: 4),
+        'requestId': 'ask-1',
+        'responseMode': 'message',
+        'questions': [
+          {
+            'id': 'target',
+            'header': 'Target',
+            'question': 'Which device?',
+            'options': []
+          },
+        ],
+        'questionAnswer': {
+          'requestId': 'ask-1',
+          'answers': {
+            'target': ['Tablet']
+          },
+        },
+      },
+      {
+        ...turnItem('user_message', id: 'echo', ordinal: 5),
+        'messageId': 'async-answer:ask-1',
+        'inputIntent': 'turn_start',
+        'text': 'Synthetic answer',
+        'attachments': [],
+      },
+    ]);
+    final projection = snapshot['projection'] as Map<String, Object?>;
+    final items = projection['turnItems'] as List<Map<String, Object?>>;
+    items.last['status'] = 'pending';
+    projection['visibleTurnItems'] = items.map(_visible).toList();
+    await server.openExistingThread(tester, snapshot: snapshot);
+
+    expect(
+        find.descendant(
+            of: find.byType(T3QueuePanel),
+            matching: find.text('Queued prompt')),
+        findsOneWidget);
+    expect(
+        find.descendant(
+            of: find.byType(T3UserInputCard), matching: find.text('Tablet')),
+        findsOneWidget);
+    expect(find.byType(TimelineMessageBubble), findsNothing);
+    expect(find.text('Run interruption'), findsNothing);
+    expect(find.byType(T3TurnItemTile), findsOneWidget);
+  });
+
+  test('timeline retains meaningful cancellations, checkpoints and other runs',
+      () {
+    final answer = {
+      ...turnItem('user_message'),
+      'messageId': 'async-answer:q',
+      'inputIntent': 'queued_turn',
+      'text': 'Keep me',
+      'attachments': [],
+    };
+    final cancelled = {..._assistant('reply', 1, ''), 'status': 'cancelled'};
+    final retained = [
+      {...answer, 'runId': 'different'},
+      {...answer, 'runId': null, 'messageId': 'normal'},
+      {...cancelled, 'text': 'Partial'},
+      {...cancelled, 'textOmitted': true},
+      {
+        ...cancelled,
+        'attachments': [
+          {'id': 'image', 'type': 'image'}
+        ]
+      },
+      turnItem('checkpoint'),
+      {...turnItem('run_interrupt_result'), 'message': 'Stopped'},
+      {
+        ...turnItem('user_input_request'),
+        'requestId': 'request',
+        'questions': [],
+        'questionAnswer': {'requestId': 'q', 'answers': <String, Object?>{}},
+      },
+    ].map(T3TurnItem.fromJson).toList();
+    expect(
+        T3ThreadView.filterTimelineItems([
+          T3TurnItem.fromJson(answer),
+          T3TurnItem.fromJson({
+            ...turnItem('run_interrupt_result'),
+            'message': '',
+            'status': 'cancelled'
+          }),
+          ...retained,
+        ]),
+        retained);
   });
 
   _testApp('todo lists split work groups and show their steps immediately',

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:android_ssh_codex/src/t3/model/t3_commands.dart';
 import 'package:android_ssh_codex/src/t3/model/t3_server_config.dart';
 import 'package:android_ssh_codex/src/t3/model/t3_shell_models.dart';
@@ -564,6 +566,299 @@ void main() {
     }) as T3UnknownTurnItem;
     expect(unknown.rawType, 'future_item');
     expect(unknown.title, 'A future item');
+  });
+
+  test('decodes omitted content, delivery and immutable sender attribution',
+      () {
+    final user = T3TurnItem.fromJson({
+      ...turnItem('user_message'),
+      'messageId': 'message',
+      'inputIntent': 'turn_start',
+      'attachments': [],
+      'text': '',
+      'textOmitted': true,
+      'senderThreadId': 'sender',
+      'linkedSender': {'title': 'Review'},
+      'scheduledTaskId': 'task',
+    }) as T3UserMessageItem;
+    expect(user.textOmitted, isTrue);
+    expect(user.senderThreadId, 'sender');
+    expect(user.linkedSender?['title'], 'Review');
+    expect(() => user.linkedSender!.clear(), throwsUnsupportedError);
+    expect(user.scheduledTaskId, 'task');
+
+    const omitted = {'text': '', 'streaming': false, 'textOmitted': true};
+    final assistant = T3TurnItem.fromJson({
+      ...turnItem('assistant_message'),
+      ...omitted,
+      'messageId': 'reply',
+      'delivery': 'message',
+    }) as T3AssistantMessageItem;
+    expect(assistant.textOmitted, isTrue);
+    expect(assistant.delivery, 'message');
+    final reasoning = T3TurnItem.fromJson({
+      ...turnItem('reasoning'),
+      ...omitted,
+    }) as T3ReasoningItem;
+    expect(reasoning.textOmitted, isTrue);
+    final command = T3TurnItem.fromJson({
+      ...turnItem('command_execution'),
+      'input': 'ls',
+      'outputOmitted': true,
+    }) as T3CommandExecutionItem;
+    expect(command.outputOmitted, isTrue);
+    final tool = T3TurnItem.fromJson({
+      ...turnItem('dynamic_tool'),
+      'viewedImagePath': 'plot.png',
+      'outputExpired': true,
+    }) as T3DynamicToolItem;
+    expect(tool.viewedImagePath, 'plot.png');
+    expect(tool.outputExpired, isTrue);
+  });
+
+  test('validates and freezes recorded question answers', () {
+    T3UserInputRequestItem decode(Object? answer) => T3TurnItem.fromJson({
+          ...turnItem('user_input_request'),
+          'requestId': 'request',
+          'questions': [],
+          'questionAnswer': answer,
+        }) as T3UserInputRequestItem;
+    const recorded = {
+      'requestId': 'request',
+      'answers': {
+        'mode': ['quick']
+      },
+      'questionTextById': {'mode': 'Mode?'},
+    };
+    expect(decode(null).questionAnswer, isNull);
+    final answer = decode(recorded).questionAnswer!;
+    expect(answer, recorded);
+    expect(() => (answer['answers'] as Map).clear(), throwsUnsupportedError);
+    for (final invalid in [
+      {...recorded, 'requestId': ' '},
+      {...recorded, 'answers': []},
+      {'requestId': 'request'},
+    ]) {
+      expect(() => decode(invalid), throwsA(isA<T3SchemaException>()));
+    }
+  });
+
+  group('promoted tool outputs', () {
+    T3DynamicToolItem tool(String name, Object? output,
+            {String status = 'completed'}) =>
+        T3TurnItem.fromJson({
+          ...turnItem('dynamic_tool'),
+          'toolName': name,
+          'output': output,
+          'status': status,
+        }) as T3DynamicToolItem;
+
+    const sent = {'sentMessage': ' **Ready** '};
+    final encoded = jsonEncode(sent);
+
+    test('recognizes built-in names and unwraps MCP and command output', () {
+      for (final name in [
+        'send_to_user',
+        'mcp__t3-code__send_to_user',
+        't3-code.send_to_user',
+        't3-code-direct.send_to_user',
+        'mcp__t3_code_direct__send_to_user',
+        't3_code:send_to_user',
+        't3code/send_to_user',
+        't3-code · send_to_user',
+        'mcp-t3 code_send_to_user',
+        't3-code-server_1_send_to_user',
+        'send_to_user complete',
+        '  send_to_user COMPLETED  ',
+        'execute',
+      ]) {
+        expect(tool(name, sent).sentMessage, sent['sentMessage'], reason: name);
+      }
+      for (final output in [
+        {
+          'structuredContent': sent,
+          'content': {'isError': true}
+        },
+        {
+          'content': [
+            {'text': '{invalid'},
+            {'type': 'text', 'text': encoded},
+            {
+              'text': {'sentMessage': 'later'}
+            },
+          ]
+        },
+        [
+          {
+            'text': {'text': encoded}
+          }
+        ],
+        [
+          {'text': sent}
+        ],
+        encoded,
+        jsonEncode(encoded),
+        {'output': 'log\nCommand output:\n$encoded'},
+      ]) {
+        expect(tool('execute', output).sentMessage, sent['sentMessage'],
+            reason: '$output');
+      }
+    });
+
+    test('rejects unrelated tools, incomplete calls and errors at any level',
+        () {
+      for (final name in [
+        'other.send_to_user',
+        'mcp__other__send_to_user',
+        'html_render',
+        'execute complete'
+      ]) {
+        expect(tool(name, sent).isPromotedTimelineItem, isFalse, reason: name);
+      }
+      for (final status in ['running', 'failed', 'cancelled']) {
+        expect(tool('send_to_user', sent, status: status).sentMessage, isNull);
+      }
+      for (final output in [
+        {'isError': true, 'structuredContent': sent},
+        {
+          'structuredContent': {...sent, 'is_error': true}
+        },
+        {'_tag': 'OrchestratorMcpFailure', ...sent},
+        [
+          {'text': encoded},
+          {
+            'text': {'error': 'failed'}
+          }
+        ],
+        {'sentMessage': '  '},
+        {'sentMessage': 123},
+        {'sentMessage': 'x' * 4001},
+        {'output': encoded},
+        '{broken',
+      ]) {
+        expect(tool('send_to_user', output).sentMessage, isNull);
+      }
+      expect(tool('execute', {'sentMessage': 'x' * 4000}).sentMessage,
+          hasLength(4000));
+    });
+
+    test('bounds recursion, list length, total nodes and UTF-8 bytes', () {
+      bool promotes(Object output) =>
+          tool('execute', output).isPromotedTimelineItem;
+      Object nested(int depth) =>
+          depth == 0 ? sent : {'structuredContent': nested(depth - 1)};
+      expect(promotes(nested(4)), isTrue);
+      expect(promotes(nested(5)), isFalse);
+
+      List<Object> parts(int count) => List.filled(count, {'text': sent});
+      expect(promotes(parts(32)), isTrue);
+      expect(promotes(parts(33)), isFalse);
+      // One root, four nested lists, then 123 or 124 text nodes.
+      for (final extra in [27, 28]) {
+        expect(
+            promotes([
+              for (final size in [32, 32, 32, extra]) {'text': parts(size)},
+            ]),
+            extra == 27);
+      }
+      final padding = ' ' * (16384 - utf8.encode(encoded).length);
+      expect(promotes('$padding$encoded'), isTrue);
+      expect(promotes(' $padding$encoded'), isFalse);
+      expect(
+          promotes([
+            {'text': '界' * 5500},
+            {'text': encoded}
+          ]),
+          isFalse);
+      expect(
+          promotes([
+            {'text': 'x' * 8192},
+            {'text': 'y' * 8192},
+            {'text': encoded}
+          ]),
+          isFalse);
+    });
+
+    test('validates rendered HTML, widget IDs and completed status', () {
+      const html = {
+        'attachmentId': 'preview',
+        'title': '  Report ',
+        'height': 420.5
+      };
+      const output = {'htmlRender': html};
+      final preview = tool('t3-code.html_render', output).htmlRender!;
+      expect(preview.attachmentId, 'preview');
+      expect(preview.title, 'Report');
+      expect(preview.height, 420.5);
+      expect(
+          tool('execute', {
+            'htmlRender': {...html, 'title': ' '}
+          }).htmlRender?.title,
+          'HTML');
+      expect(tool('html_render', output, status: 'running').htmlRender, isNull);
+      for (final invalid in [
+        {'attachmentId': ''},
+        {'attachmentId': 'x' * 257},
+        {'height': double.infinity},
+        {'height': '420'},
+        {'title': 'x' * 201},
+        {'title': false},
+      ]) {
+        expect(
+            tool('html_render', {
+              'htmlRender': {...html, ...invalid}
+            }).htmlRender,
+            isNull);
+      }
+      const widget = {
+        'widget': {'id': 'weather'}
+      };
+      expect(tool('t3_widget_set', widget).homeWidgetId, 'weather');
+      expect(tool('execute', {'homeWidgetId': 'clock'}).homeWidgetId, 'clock');
+      expect(tool('execute', {'homeWidgetId': ' '}).homeWidgetId, isNull);
+      expect(
+          tool('t3_widget_set', widget, status: 'failed').homeWidgetId, isNull);
+      expect(
+          tool('execute', {...widget, 'isError': true}).homeWidgetId, isNull);
+    });
+
+    test('MCP apps must match the exact server, tool and UI resource', () {
+      const app = {
+        'attachmentId': 'map',
+        'server': 'geo',
+        'tool': 'plot',
+        'resourceUri': 'ui://map'
+      };
+      const output = {'t3McpApp': app};
+      for (final name in ['geo.plot', 'mcp__geo__plot']) {
+        final payload = tool(name, {'structuredContent': output}).mcpApp!;
+        expect(payload.attachmentId, 'map');
+        expect(payload.server, 'geo');
+        expect(payload.tool, 'plot');
+        expect(payload.resourceUri, 'ui://map');
+      }
+      for (final name in [
+        'geo.other',
+        'mcp__other__plot',
+        'execute',
+        'geo.plot completed'
+      ]) {
+        expect(tool(name, output).mcpApp, isNull);
+      }
+      for (final invalid in [
+        {'attachmentId': ' '},
+        {'attachmentId': 'x' * 257},
+        {'resourceUri': 'https://example.com'},
+        {'resourceUri': 'ui://${'x' * 4092}'},
+      ]) {
+        expect(
+            tool('geo.plot', {
+              't3McpApp': {...app, ...invalid}
+            }).mcpApp,
+            isNull);
+      }
+      expect(tool('geo.plot', {...output, 'error': 'failed'}).mcpApp, isNull);
+    });
   });
 
   test('decodes tool calls and work notes shown in the work log', () {

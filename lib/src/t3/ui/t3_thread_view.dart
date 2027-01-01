@@ -50,6 +50,32 @@ class T3ThreadView extends StatefulWidget {
   final T3AttachmentPicker? pickAttachment;
   final T3AttachmentReader? readAttachmentBytes;
 
+  static List<T3TurnItem> filterTimelineItems(List<T3TurnItem> items) {
+    final asyncAnswerRunByMessageId = <String, String?>{
+      for (final item in items.whereType<T3UserInputRequestItem>())
+        if (item.questionAnswer?['requestId'] case final String id
+            when id.isNotEmpty)
+          'async-answer:$id': item.runId,
+    };
+
+    return items.where((item) {
+      if (item is T3UserMessageItem) {
+        if (item.inputIntent == 'queued_turn' && item.status == 'pending') {
+          return false;
+        }
+        return !asyncAnswerRunByMessageId.containsKey(item.messageId) ||
+            asyncAnswerRunByMessageId[item.messageId] != item.runId;
+      }
+      if (item.status != 'cancelled') return true;
+      if (item is T3AssistantMessageItem) {
+        return item.text.isNotEmpty ||
+            item.attachments.isNotEmpty ||
+            item.textOmitted;
+      }
+      return item is! T3RunInterruptItem;
+    }).toList();
+  }
+
   @override
   State<T3ThreadView> createState() => _T3ThreadViewState();
 }
@@ -608,7 +634,7 @@ class _T3ThreadViewState extends State<T3ThreadView> {
       if (_controller.activeThreadError != null) return const SizedBox.shrink();
       return const Center(child: Text('Loading thread…'));
     }
-    final items = projection.visibleTurnItems;
+    final items = T3ThreadView.filterTimelineItems(projection.visibleTurnItems);
     final canLoad = state.hasMoreHistory && state.historyCursor != null;
     if (items.isEmpty && !canLoad) {
       return const Center(child: Text('No messages yet'));
