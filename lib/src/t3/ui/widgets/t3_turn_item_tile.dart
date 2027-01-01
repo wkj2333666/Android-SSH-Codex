@@ -103,6 +103,7 @@ class T3TurnItemTile extends StatelessWidget {
 
   static (String, IconData)? _activityPresentation(T3TurnItem item) =>
       switch (item) {
+        T3DynamicToolItem(isPromotedTimelineItem: true) => null,
         T3DynamicToolItem(:final toolName) => (
             toolName ?? 'Tool call',
             Icons.build_outlined,
@@ -146,13 +147,45 @@ class T3TurnItemTile extends StatelessWidget {
     );
   }
 
+  Widget _userMessage(BuildContext context, T3UserMessageItem item) {
+    final sender = item.senderThreadId;
+    final linked = item.linkedSender;
+    final title = linked?['title'];
+    final open = onOpenThread;
+    String? label;
+    if (sender != null || linked != null) {
+      label = title is String && title.trim().isNotEmpty
+          ? title
+          : 'From another thread';
+    } else if (item.scheduledTaskId != null) {
+      label = 'Scheduled task';
+    }
+    return _message(
+      context,
+      item.text,
+      item.attachments,
+      user: true,
+      textOmitted: item.textOmitted,
+      senderLabel: label,
+      onOpenSender: sender != null && linked == null && open != null
+          ? () => open(sender)
+          : null,
+    );
+  }
+
   Widget _message(
     BuildContext context,
     String text,
     List<Map<String, Object?>> attachments, {
     required bool user,
     bool streaming = false,
+    bool textOmitted = false,
+    String? senderLabel,
+    VoidCallback? onOpenSender,
   }) {
+    final theme = Theme.of(context);
+    final muted = theme.textTheme.bodySmall
+        ?.copyWith(color: theme.colorScheme.onSurfaceVariant);
     final threadLinks = text.isEmpty
         ? const <T3MarkdownThreadLink>[]
         : extractT3ThreadLinks(text);
@@ -166,10 +199,23 @@ class T3TurnItemTile extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         spacing: 8,
         children: [
+          if (senderLabel != null)
+            if (onOpenSender != null)
+              TextButton.icon(
+                onPressed: onOpenSender,
+                icon: const Icon(Icons.hub_outlined, size: 16),
+                label: Text(senderLabel),
+                style:
+                    TextButton.styleFrom(textStyle: theme.textTheme.labelSmall),
+              )
+            else
+              Text(senderLabel, style: muted),
           if (text.isNotEmpty)
             SelectionArea(
               child: MarkdownContent(text: text, selectable: false),
-            ),
+            )
+          else if (textOmitted)
+            Text('Message text omitted', style: muted),
           if (threadLinkScope != null)
             Wrap(
               key: const Key('t3-message-thread-links'),
@@ -209,24 +255,26 @@ class T3TurnItemTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final item = this.item;
     return switch (item) {
-      T3UserMessageItem(:final text, :final attachments) => _message(
+      T3UserMessageItem() => _userMessage(context, item),
+      T3AssistantMessageItem() => _message(
           context,
-          text,
-          attachments,
-          user: true,
+          item.text,
+          item.attachments,
+          user: false,
+          streaming: item.streaming,
+          textOmitted: item.textOmitted,
         ),
-      T3AssistantMessageItem(
-        :final text,
-        :final attachments,
-        :final streaming,
-      ) =>
-        _message(context, text, attachments, user: false, streaming: streaming),
       T3ProposedPlanItem() => _T3PlanCard(
           key: ValueKey((item.threadId, item.planId)),
           item: item,
           onImplement: onImplementPlan,
         ),
-      T3ReasoningItem(:final text) => _details([SelectableText(text)]),
+      T3ReasoningItem(:final text) => _details([
+          if (text.isEmpty && item.textOmitted)
+            const Text('Reasoning omitted')
+          else
+            SelectableText(text),
+        ]),
       T3CommandExecutionItem() => _T3CommandDetails(
           key: ValueKey((item.threadId, item.id)),
           item: item,
@@ -285,11 +333,34 @@ class T3TurnItemTile extends StatelessWidget {
           record: subagentRecord,
           onOpenThread: onOpenThread,
         ),
+      T3DynamicToolItem(sentMessage: final text?) =>
+        _message(context, text, const [], user: false, senderLabel: 'T3 Code'),
+      T3DynamicToolItem(htmlRender: final html?) => _T3PromotedCard(
+          icon: Icons.web_outlined,
+          title: html.title,
+          subtitle: 'Rendered HTML preview',
+          onOpenWebUi: onOpenWebUi,
+        ),
+      T3DynamicToolItem(homeWidgetId: != null) => _T3PromotedCard(
+          icon: Icons.widgets_outlined,
+          title: 'Home Screen widget',
+          subtitle: "Home Screen widgets aren't supported on this platform.",
+          onOpenWebUi: onOpenWebUi,
+        ),
+      T3DynamicToolItem(mcpApp: final app?) => _T3PromotedCard(
+          icon: Icons.apps_outlined,
+          title: item.title ?? '${app.server} · ${app.tool}',
+          subtitle: 'Interactive MCP app',
+          onOpenWebUi: onOpenWebUi,
+        ),
       T3DynamicToolItem(:final input, :final output, :final outputOmitted) =>
         _details([
           if (_display(input) case final text?) _CodeText(text),
+          if (item.viewedImagePath case final path?) SelectableText(path),
           if (_display(output) case final text?)
             _CodeText(text)
+          else if (output == null && item.outputExpired)
+            const Text('Output expired')
           else if (outputOmitted)
             const Text('Output omitted'),
         ]),
@@ -643,6 +714,44 @@ class _T3FeedbackRequestCardState extends State<_T3FeedbackRequestCard> {
       ],
     );
   }
+}
+
+class _T3PromotedCard extends StatelessWidget {
+  const _T3PromotedCard({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.onOpenWebUi,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final VoidCallback? onOpenWebUi;
+
+  @override
+  Widget build(BuildContext context) => Card(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ListTile(
+              leading: Icon(icon),
+              title: Text(title),
+              subtitle: Text(subtitle),
+            ),
+            if (onOpenWebUi != null)
+              Padding(
+                padding: const EdgeInsets.only(left: 8, bottom: 4),
+                child: TextButton.icon(
+                  onPressed: onOpenWebUi,
+                  icon: const Icon(Icons.open_in_new),
+                  label: const Text('Open in T3 Web UI'),
+                ),
+              ),
+          ],
+        ),
+      );
 }
 
 class _T3WebRequestCard extends StatelessWidget {
@@ -1268,7 +1377,10 @@ class _T3CommandDetailsState extends State<_T3CommandDetails> {
         _CodeText(item.input),
         if (item.exitCode case final code?) Text('Exit code $code'),
         if (_truncated) const Text('[earlier output truncated]'),
-        if (output != null) _CodeText(output),
+        if (output != null)
+          _CodeText(output)
+        else if (item.outputOmitted)
+          const Text('Output omitted'),
         if (_error case final error?) _InlineError(error),
       ],
     );

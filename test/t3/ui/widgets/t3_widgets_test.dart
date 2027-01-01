@@ -216,6 +216,185 @@ void main() {
   const threadLink = 't3-thread://v2/env-1/$linkedThreadId';
   const linkChipsKey = Key('t3-message-thread-links');
 
+  testWidgets(
+      'send_to_user is a copyable assistant bubble with working thread links',
+      (tester) async {
+    const text = '**Result** \$x^2\$\n\n[Review]($threadLink)';
+    final opened = <T3ThreadLinkTarget>[];
+    T3TurnItem sent(String status) => _item('dynamic_tool', {
+          'status': status,
+          'toolName': 'send_to_user',
+          'output': {'sentMessage': text},
+        });
+    for (final status in ['running', 'failed']) {
+      expect(T3TurnItemTile.groupedActivityLabel(sent(status)), 'send_to_user');
+    }
+    final item = sent('completed');
+    expect(T3TurnItemTile.groupedActivityLabel(item), isNull);
+    await _pumpCard(
+        tester,
+        T3ThreadLinkScope(
+          onOpen: (_, target) async => opened.add(target),
+          child: T3TurnItemTile(item: item),
+        ));
+    expect(find.byType(ExpansionTile), findsNothing);
+    final bubble = tester
+        .widget<TimelineMessageBubble>(find.byType(TimelineMessageBubble));
+    expect(bubble.user, isFalse);
+    expect(bubble.copyableText, text);
+    expect(find.text('T3 Code'), findsOneWidget);
+    final markdown = find.descendant(
+        of: find.byType(SelectionArea), matching: find.byType(MarkdownBody));
+    expect(tester.widget<MarkdownBody>(markdown).selectable, isFalse);
+    expect(tester.widget<Math>(find.byType(Math)).parseError, isNull);
+    await _tap(
+        tester,
+        find.descendant(
+            of: markdown, matching: find.text('Review', findRichText: true)));
+    await _tap(
+        tester,
+        find.descendant(
+            of: find.byKey(linkChipsKey), matching: find.byType(ActionChip)));
+    const target = (environmentId: 'env-1', threadId: linkedThreadId);
+    expect(opened, [target, target]);
+  });
+
+  testWidgets(
+      'promoted app, HTML and widget cards open the Web UI when available',
+      (tester) async {
+    var opens = 0;
+    for (final (name, output, icon, title, subtitle) in [
+      (
+        'html_render',
+        {
+          'htmlRender': {
+            'attachmentId': 'html',
+            'title': 'Report',
+            'height': 300
+          }
+        },
+        Icons.web_outlined,
+        'Report',
+        'Rendered HTML preview'
+      ),
+      (
+        't3_widget_set',
+        {
+          'widget': {'id': 'clock'}
+        },
+        Icons.widgets_outlined,
+        'Home Screen widget',
+        "Home Screen widgets aren't supported on this platform."
+      ),
+      (
+        'geo.plot',
+        {
+          't3McpApp': {
+            'attachmentId': 'app',
+            'server': 'geo',
+            'tool': 'plot',
+            'resourceUri': 'ui://plot'
+          }
+        },
+        Icons.apps_outlined,
+        'geo · plot',
+        'Interactive MCP app'
+      ),
+    ]) {
+      final item = _item('dynamic_tool', {'toolName': name, 'output': output});
+      expect(T3TurnItemTile.groupedActivityLabel(item), isNull);
+      await _pumpCard(
+          tester, T3TurnItemTile(item: item, onOpenWebUi: () => opens++));
+      expect(find.byType(ExpansionTile), findsNothing);
+      expect(find.byIcon(icon), findsOneWidget);
+      expect(find.text(title), findsOneWidget);
+      expect(find.text(subtitle), findsOneWidget);
+      await _tap(tester, find.text('Open in T3 Web UI'));
+      await _pumpCard(tester, T3TurnItemTile(item: item));
+      expect(find.text('Open in T3 Web UI'), findsNothing);
+    }
+    expect(opens, 3);
+  });
+
+  testWidgets(
+      'message omissions and sender captions respect thread attribution',
+      (tester) async {
+    final opened = <String>[];
+    Future<void> pumpUser(Map<String, Object?> fields) => _pumpCard(
+          tester,
+          T3TurnItemTile(
+            onOpenThread: opened.add,
+            item: _item('user_message', {
+              ...messages['user_message']!,
+              'text': '',
+              'textOmitted': true,
+              'scheduledTaskId': 'daily',
+              ...fields,
+            }),
+          ),
+        );
+    await pumpUser({'senderThreadId': 'parent'});
+    expect(find.text('Message text omitted'), findsOneWidget);
+    expect(find.text('Scheduled task'), findsNothing);
+    await _tap(tester, find.text('From another thread'));
+    expect(opened, ['parent']);
+    await pumpUser({
+      'senderThreadId': 'remote',
+      'linkedSender': {'title': 'Reviewer'}
+    });
+    expect(find.text('Reviewer'), findsOneWidget);
+    expect(find.byType(TextButton), findsNothing);
+    await pumpUser({});
+    expect(find.text('Scheduled task'), findsOneWidget);
+    await _pumpCard(
+        tester,
+        T3TurnItemTile(
+            item: _item('assistant_message', {
+          'messageId': 'reply',
+          'text': '',
+          'streaming': false,
+          'textOmitted': true,
+        })));
+    expect(find.text('Message text omitted'), findsOneWidget);
+    expect(find.byType(MarkdownContent), findsNothing);
+  });
+
+  testWidgets(
+      'activity details report missing output, image paths and reasoning',
+      (tester) async {
+    for (final (type, fields, label, detail) in [
+      (
+        'dynamic_tool',
+        {
+          'toolName': 'view_image',
+          'viewedImagePath': 'plot.png',
+          'outputExpired': true
+        },
+        'view_image',
+        'Output expired'
+      ),
+      (
+        'reasoning',
+        {'text': '', 'streaming': false, 'textOmitted': true},
+        'Reasoning',
+        'Reasoning omitted'
+      ),
+      (
+        'command_execution',
+        {'input': 'ls', 'outputOmitted': true},
+        'Command execution',
+        'Output omitted'
+      ),
+    ]) {
+      await _pumpCard(tester, T3TurnItemTile(item: _item(type, fields)));
+      await _tap(tester, find.text(label));
+      expect(find.text(detail), findsOneWidget);
+      if (type == 'dynamic_tool') {
+        expect(_selectable('plot.png'), findsOneWidget);
+      }
+    }
+  });
+
   testWidgets('assistant Markdown links and chips open the exact T3 thread', (
     tester,
   ) async {
@@ -1391,6 +1570,43 @@ void main() {
     expect(calls.last,
         (item.requestId, T3ApprovalDecision.cancel, 'Only for this project'));
     expect(find.textContaining('Connection closed'), findsNothing);
+  });
+
+  testWidgets(
+      'resolved input uses recorded answers per question after runtime answers',
+      (tester) async {
+    final item = _item('user_input_request', {
+      'requestId': 'input-1',
+      'responseMode': 'message',
+      'questions': [
+        _singleQuestion,
+        {..._singleQuestion, 'id': 'other'}
+      ],
+      'questionAnswer': {
+        'requestId': 'input-1',
+        'answers': {
+          'speed': ['unit'],
+          'other': ['Recorded response']
+        },
+      },
+    }) as T3UserInputRequestItem;
+    await _pumpCard(tester, T3UserInputCard(item: item));
+    expect(find.text('Quick'), findsOneWidget);
+    expect(find.text('Recorded response'), findsOneWidget);
+    await _pumpCard(
+        tester,
+        T3UserInputCard(
+          item: item,
+          runtimeRequest:
+              _request('input-1', 'user_input', status: 'resolved', response: {
+            'answers': {
+              'speed': ['Thorough']
+            },
+          }),
+        ));
+    expect(find.text('Thorough'), findsOneWidget);
+    expect(find.text('Quick'), findsNothing);
+    expect(find.text('Recorded response'), findsOneWidget);
   });
 
   testWidgets('user input submits single, multiple and custom answers',
